@@ -1,0 +1,145 @@
+# Native build bug audit — 2026-11-28
+
+Method: manual review of `native/`, ASan+UBSan build of the `--check` suite
+(`-fsanitize=address,undefined -fsanitize-recover=address`), and `clang-tidy`
+bugprone/analyzer checks on `audio_event.c`, `persistence.c`, `locale.c`.
+The normal binary was rebuilt afterwards; `make -C native/app check` is green
+(rc=0, empty stderr). No source was modified by this audit.
+
+Severity: **CRITICAL** = easy to trigger gameplay failure or memory corruption;
+**HIGH** = undefined behavior or data loss; **MED** = broken affordance /
+reliability; **LOW** = edge case, harness-only, or cosmetic.
+
+## CRITICAL
+
+### C1 — Focus loss then New Game hard-exits the process (PROVEN)
+`vertical_slice.c:28790-28836` keeps `level`/`runtime` alive and only arms
+`live_session_resume`; only the Continue route consumes that flag
+(`:9434-9444`). New Game reaches `bounce_game_load_level_entry()`, which
+refuses to load while `game->runtime != NULL` (`game.c:542`); the frame loop
+converts the `-1` into `failed = 1` and breaks (`:39618-39628`).
+Trigger: alt-tab during play → menu → New Game → pick a level.
+Fix: on any non-Continue exit from MENU while `live_session_resume` is set,
+call `app_end_canonical_gameplay(app)` and clear the flag first.
+
+### C2 — Out-of-bounds read decoding a malformed Record 3 snapshot (PROVEN)
+`persistence.c:307-377` reads counts and then loops over tile deltas and thorn
+records, but checks `size == expected` only **after** the loops (`:374-375`).
+A crafted v2 record declaring the 79-byte prefix with large legal counts reads
+past its payload; with a large earlier directory entry it can cross the
+1 MiB static buffer boundary. ASan crash / garbage resume state.
+Fix: after each count, compute `needed = 79 + 5*tile_count + 8*thorn_count`
+and reject before entering the loops.
+
+## HIGH
+
+### H1 — C11 data race on `volume` (PROVEN by code; TSan-reported)
+`audio_player.c:92,348-360,554-566` / `audio_player.h:171-177`: gameplay calls
+`set_volume()` from the main thread while the audio worker reads
+`player->volume` unlocked on every render. The "atomic on every supported
+platform" comment is not a C11 guarantee; formally UB.
+Fix: `_Atomic unsigned int volume` with relaxed ops, or take `player->mutex`.
+
+### H2 — Volume record 6 is erased by ordinary writes (PROVEN, two variants)
+- `persistence.c:1099-1102` — `save_t9_enabled()` passes `have_volume=false`;
+  toggling numeric keypad drops record 6 (callers `vertical_slice.c:2652,29755`).
+- `persistence.c:1387,1452,1514` — `have_volume = load_volume()==0 && volume!=0`
+  treats a legal volume **0** as absent; later Exit/reset/score writes drop it.
+Impact: next launch restores 100. Existing `VOLUME-ZERO` check only covers
+save/load, not a subsequent unrelated write.
+Fix: always load and pass `have_volume=true` (loader supplies the 100 default).
+
+### H3 — Global audio sink can be detached by another owner (PROVEN)
+`audio_event.c:24-48`, `audio_player.c:507-527`: `detach_sink()` unconditionally
+calls `set_sink(NULL,NULL)`, so destroying one player clears a second player's
+(or any other consumer's) sink; audio dies silently. ASan also exposed the
+related dangling-context case below (M1).
+Fix: clear only if the installed `(sink, context)` pair belongs to this player,
+or refuse a second attach.
+
+## MED
+
+### M1 — Stack-use-after-return in the self-test harness (PROVEN, ASan)
+`vertical_slice.c:31710-31720` `god_audio_log_sink()` writes through a context
+pointer into the frame of `verify_god_mode_cheat_activation()`. The sink is
+installed at `:31877` but cleared only `if (sink_was_installed)` at `:32084-32085`,
+so when no sink existed before, it survives the function's return and later
+cheat verifiers write into dead stack memory. ASan: 8 errors, 2 sites; normal
+build silently invokes UB and can corrupt neighbouring locals or a later
+verifier's assertions.
+Fix: always clear the sink; restore the previous sink/context if one existed.
+
+### M2 — DRAIN neither drains nor honours timeout 0 (PROVEN)
+`audio_player.c:681-697,705-707`; `audio_player.h:132`: with
+`drain_timeout_ms == 0` the DRAIN branch is skipped entirely, but the worker
+still processes the whole queue and `pthread_join()` waits unbounded. Also
+`backend.drain()` is never called in production (only check binaries), so
+buffered sound is discarded at `close()` despite "a sound in flight is allowed
+to finish". Fix: treat DRAIN+0 as DISCARD; after join call `backend.drain()`
+with a bounded wait if the backend needs one.
+
+### M3 — `q` during gameplay loses the resume snapshot (PROVEN)
+`vertical_slice.c:29759-29775` writes theme/T9/volume but no Record 3; the
+cleanup path (`:39656-39682`) writes none. Window-close (`:30122-30128`) and
+Escape (`:29875-29883`) do capture+write.
+Fix: call `app_capture_resume_snapshot()` + `app_write_resume_snapshot()` in
+the `q` branch before `running = 0`.
+
+### M4 — Menu Exit after focus loss writes a stale snapshot (PROVEN)
+`vertical_slice.c:29734-29735` writes `app->resume_record3` verbatim, while
+`app_apply_focus_lost()` deliberately captures nothing (`:28808-28811`).
+Impact: focus out → Exit discards the live session; no Continue next launch.
+Fix: if a live level/runtime exists, capture from `GAMEPLAY` before writing.
+
+### M5 — Numpad 5 SELECT is inert (PROVEN)
+`input_state.c:250-255` sets `confirm_start` from `KP_CONFIRM` and documents it
+as MENU SELECT, but `app_ui_input_from_source()` (`vertical_slice.c:16127-16138`)
+omits that case, so both consumers (`:29339,29400`) map it to `OTHER`.
+Fix: add `case BOUNCE_INPUT_SOURCE_KP_CONFIRM: return BOUNCE_UI_INPUT_SELECT;`.
+
+## LOW
+
+- **L1 — WM close message can be spoofed** (`vertical_slice.c:30072-30073`):
+  only `data.l[0]` is checked; no `message_type == WM_PROTOCOLS` validation.
+  Any X client can force a save+quit. Store and require the WM_PROTOCOLS atom.
+- **L2 — Leak on failed level verification** (`asset_inventory.c:386-389`):
+  dimension mismatch `goto done` skips `bounce_runtime_level_tiles_destroy()`.
+  Check-only, per bad entry.
+- **L3 — Test fixture leak** (`vertical_slice.c:32838`, `verify_numeric_keypad`):
+  ASan reports 2,838 bytes / 5 allocations (level, runtime tiles, copied path)
+  because the final `dispatch_fixture_gameplay()` is never shut down.
+- **L4 — Lock-free assertion can compile out** (`audio_backend_null.c:39-43`):
+  `#if ATOMIC_INT_LOCK_FREE` skips the assertion when the macro is 0/undefined.
+  Make it unconditional or `#error`.
+- **L5 — Ignored pthread/clock errors** (`audio_player.c:240-273,299-312,
+  369-381,548-551,648-656,669-706`): a failed `clock_gettime()` leaves `now`
+  uninitialised, producing a bogus drain deadline; lock/cond/join failures are
+  silent. Check at least `clock_gettime()` and log the rest.
+- **L6 — Auto-repeat filter can swallow a real double-tap** (SUSPECTED,
+  `vertical_slice.c:28426-28443`): equal timestamps are treated as a repeat
+  pair even with different serials. Require serial equality when available.
+- **L7 — `q`/EXIT inconsistent on Settings/About/forms** (`vertical_slice.c:
+  16131-16132`, `ui_shell.c:2441-2450,2301-2304,2346-2349`): those screens
+  return to MENU without setting `menu.pending_action`, so the quitter at
+  `:29702` never runs. Set pending EXIT or special-case `XK_q`.
+- **L8 — Suspected signed overflow from crafted resume coordinates** (SUSPECTED,
+  `vertical_slice.c:9758-9760` → `player.c:926-971`): Java wraps, C signed
+  overflow is UB. Clamp restored coordinates on load.
+- **L9 — Audio test weaknesses** (`audio_backend_alsa.c:310-325` opens a device
+  without negotiating format; `audio_player_alsa_check.c:103-105` emits POP
+  despite the "makes no sound" claim; `audio_player_check.c:309-313` is a
+  tautological bounded-FIFO assertion). Evidence quality, not gameplay.
+- **L10 — clang-tidy noise triaged**: 27 insecure-API warnings (`fprintf`,
+  `memset`, `snprintf`), 9 bounded multiplication warnings (record count ≤ 8),
+  and `locale.c:774` "garbage value" are false positives — `strncmp(..., "en", 2)`
+  implies `normalized[2]` is in bounds. No new production bug from static analysis.
+
+## Recommended fix order
+
+1. C1, C2 (gameplay crash, memory safety).
+2. H1, H2, H3 (UB, persistent data loss, silent audio loss).
+3. M1–M5 (self-test correctness, shutdown semantics, resume affordances).
+4. LOW items as cleanup; L6/L8 need a reproducer before changing code.
+
+Regression gate after each change: `make -C native/app check` (rc=0, empty
+stderr) plus an ASan/UBSan run for anything touching memory or save data.
