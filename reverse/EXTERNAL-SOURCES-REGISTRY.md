@@ -176,6 +176,26 @@ and must NOT be resolved automatically.
 
 ---
 
+### EXT-006 — Bounce (128x128) JAR from Mobiles24 (MIDlet 1.21)
+
+- **Category:** REF / ARTIFACT
+- **URL:** https://www.mobiles24.co/downloads/s/569041-109-bounce_128x128
+- **Local artifact:** `/home/antomay/Documents/Bounce_128x128-569041-mobiles24.jar` (user-supplied, 43,182 bytes; ZIP timestamp 2004-01-23; page published 2012-12-17, 42 KB, Nokia).
+- **Classification:** REF / COMPILED ARTIFACT / CROSS-SOURCE EVIDENCE
+- **Role:** Independently obtained compiled game artifact for cross-checking recovered resources and (after decompilation) bytecode-level constants against BASE-001. Added 2026-11-28.
+- **Used for:** Provenance cross-check of resource bytes and class layout. No code has been ported from it.
+- **Evidence class:** Secondary / cross-source evidence. It never overrides BASE-001.
+- **Verified facts (2026-11-28, bytecode/container level only):**
+  - Manifest declares `MIDlet-Name: Bounce`, `MIDlet-Vendor: Nokia`, `MIDlet-Version: 1.21`, `CLDC-1.0`, `MIDP-1.0`. The page also lists MIDlet-Version 1.21 and two entry codes; those are page metadata, not independently verified behavior.
+  - 41 ZIP entries: 7 obfuscated classes (`a`, `b`, `c`, `Bounce`, `d`, `e`, `f`), all class-file major version 45 (JDK 1.1); 4 icons; 11 levels (`J2MElvl.001`–`.011`); 3 `.ott` sounds; 6 `lang.*` files.
+  - All 18 shared non-class resources (4 icons, 11 levels, 3 sounds) are **byte-identical** to `src/main/resources/`. `lang.xx` differs; `lang.de`, `lang.fr`, `lang.hu-HU`, `lang.pl-PL`, `lang.ro-RO` are absent from the local tree.
+  - Class layout differs from BASE-001 (7 vs 11 classes: no `BounceGame`, `BounceTimer`, `Translation`, `TileIDs`, `Vec2S`, `Main`). This is a **different artifact/version**, not the source of the JD-Core 1.1.3 recovery described in BASE-001.
+- **Important qualifier:** No decompiled source from this JAR has been imported or compared yet; no physics/tile claim is made from it. Its obfuscated names are not evidence of original names. Any decompilation must be labelled by tool and version, kept outside the production tree, and conflicts with BASE-001 must be recorded rather than silently adopted (Rules 2, 3, 4, 6, 7).
+- **Conflicts recorded:** None yet at source level. Resource-level difference: `lang.xx` and locale file set differ from the BASE-001 tree.
+- **Notes:** The evidence hierarchy diagram and the "Last updated 2026-10-03" line predate EXT-005 and this entry; this entry is appended without altering existing registry text (Rule 5).
+
+---
+
 ## Part C — Knowledge-Only Sources
 
 ### EXT-004 — BouncEdit Documentation (chrismoyles.net)
