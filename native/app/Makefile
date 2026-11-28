@@ -60,6 +60,7 @@ SOURCES = \
 	audio_backend.c \
 	audio_backend_null.c \
 	audio_player.c \
+	audio_device_recommend.c \
 	$(GAME_AUDIO_SOURCES) \
 	debug_tracker.c \
 	ui_shell.c \
@@ -93,7 +94,8 @@ HEADERS := $(wildcard *.h ../level/*.h ../renderer/*.h ../assets/*.h)
 .PHONY: all check check-rtpl check-audio-event check-audio-synth \
         check-audio-backend check-audio-backend-alsa check-audio-player \
         check-audio-player-alsa check-audio-lifecycle \
-        check-audio-runtime check-audio-device-config assets run clean
+        check-audio-runtime check-audio-device-config \
+        check-audio-device-recommend assets run clean
 
 all: bounce_vertical_slice
 
@@ -236,6 +238,15 @@ audio_device_config_check: audio_device_config_check.c audio_player.c audio_play
 check-audio-device-config: audio_device_config_check
 	cd ../.. && ./native/app/audio_device_config_check src/main/resources plughw:1,0
 
+# Vendor/device-aware recommendation. No ALSA, no device open and no sound: the
+# policy is asserted against a synthetic proc/sysfs fixture, and the host's own
+# devices are printed as an observation only.
+audio_device_recommend_check: audio_device_recommend_check.c audio_device_recommend.c audio_device_recommend.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ audio_device_recommend_check.c audio_device_recommend.c $(LDLIBS)
+
+check-audio-device-recommend: audio_device_recommend_check
+	./audio_device_recommend_check
+
 assets: bounce_vertical_slice
 	cd ../.. && ./native/app/bounce_vertical_slice --assets
 
@@ -246,4 +257,4 @@ clean:
 	rm -f bounce_vertical_slice rtpl_decoder_check audio_event_check audio_synth_check \
 	      audio_backend_check audio_backend_alsa_check audio_player_check \
 	      audio_player_alsa_check audio_lifecycle_check audio_runtime_check \
-	      audio_device_config_check
+	      audio_device_config_check audio_device_recommend_check

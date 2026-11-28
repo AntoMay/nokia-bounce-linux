@@ -180,3 +180,18 @@ stderr) plus an ASan/UBSan run for anything touching memory or save data.
 - Remaining from the original list: LOW items only. ASan still reports the
   pre-existing 2,838-byte fixture leak (L3); no new sanitizer finding remains.
   Audibility is still NOT PROVEN without an openable ALSA device.
+
+## Owner follow-up: vendor-aware device recommendation
+
+New native-only module `audio_device_recommend.c/.h`. It ranks playback streams
+from `/proc/asound/cardN/pcmMp/info` and reads an optional PCI/USB vendor from
+`/sys/class/sound/cardN/device/vendor`. Analogue/headphone/speaker/USB streams
+rank above HDMI/DisplayPort/S/PDIF; loopback/virtual are rejected; known audio
+silicon vendors add a small bonus. `app_resolve_audio_device()` applies it only
+when no `--audio-device` was given and the backend is not Null. An explicit name
+is copied verbatim, a failed scan leaves `NULL` (ALSA `default`), and a failed
+open never triggers a second-device retry or a Null downgrade. Two regressions
+cover the policy (`check-audio-device-recommend`, synthetic proc/sysfs) and the
+production decision (`VENDOR-AUDIO-DEVICE`, inside `--check` with a fixture where
+HDMI has the lower card number). No source in `src/main/java/` or `reverse/` is
+implied: this is a Linux convenience, not a recovered Java rule.

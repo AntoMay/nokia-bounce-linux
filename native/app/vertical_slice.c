@@ -4,6 +4,7 @@
 #include "persistence.h"
 #include "asset_inventory.h"
 #include "audio_event.h"
+#include "audio_device_recommend.h"
 #include "audio_player.h"
 #include "collision_query.h"
 #include "debug_tracker.h"
@@ -31,6 +32,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include <stdint.h>
@@ -70,6 +72,15 @@
  *     returns failure rather than degrading.
  *   - It does NOT change the default. With no flag, device_name stays NULL, which
  *     is byte-for-byte the behaviour that existed before this checkpoint.
+ *
+ * VENDOR-AUTO (owner follow-up). "No probing" above still holds for the FLAG:
+ * an explicit name is never questioned. What was added later is a separate
+ * RECOMMENDATION for the no-flag case, made from facts the kernel already
+ * publishes (/proc/asound and /sys/class/sound), ranking analogue/USB streams
+ * above HDMI and rejecting loopbacks. It never opens a device, never retries a
+ * second one after a failed open, and never degrades to Null. An explicit flag
+ * still wins, so the older contract is preserved for every caller that names a
+ * device. See audio_device_recommend.h for the evidence policy.
  *
  * PORTABILITY. The value is an opaque string handed to the backend and never
  * interpreted here, so "plughw:1,0" is ALSA's namespace and a future WASAPI
@@ -34484,6 +34495,67 @@ static int parse_audio_backend_value(const char *value,
 }
 
 /*
+ * VENDOR-AUTO -- resolve the device name that reaches the player config.
+ *
+ * The three inputs are deliberately kept separate from the scan so the exact
+ * production decision can be asserted with fixture roots in --check:
+ *   1. an explicitly named device is copied verbatim and wins over everything;
+ *   2. the Null backend asks for no device and performs no scan at all;
+ *   3. otherwise the kernel-facing recommend() ranks the playback streams and
+ *      the winner is used as a RECOMMENDATION, not a forced fallback.
+ *
+ * Return values: 1 = a recommendation was chosen, 0 = explicit name or no
+ * candidate, -1 = allocation failure. `out_name` is owned by the caller and is
+ * safe to free as soon as bounce_audio_player_create() has copied it.
+ */
+static int app_resolve_audio_device(const char *explicit_device,
+                                    BounceAudioPlayerBackend backend,
+                                    const char *proc_root,
+                                    const char *sysfs_root,
+                                    char **out_name,
+                                    BounceAudioDeviceRecommendation *out_rec)
+{
+    BounceAudioDeviceRecommendation candidate;
+    const char *chosen;
+    size_t length;
+
+    if (out_name == NULL || out_rec == NULL) {
+        return -1;
+    }
+    *out_name = NULL;
+    memset(out_rec, 0, sizeof *out_rec);
+    out_rec->vendor_id = -1;
+    out_rec->score = -1;
+
+    if (explicit_device != NULL && explicit_device[0] != '\0') {
+        chosen = explicit_device;
+    } else if (backend == BOUNCE_AUDIO_PLAYER_BACKEND_NULL) {
+        return 0; /* headless backend: no device, no scan */
+    } else {
+        memset(&candidate, 0, sizeof candidate);
+        candidate.vendor_id = -1;
+        candidate.score = -1;
+        if (bounce_audio_device_recommend(
+                proc_root, sysfs_root, &candidate) != 1) {
+            return 0; /* keep ALSA's own default, as before */
+        }
+        *out_rec = candidate;
+        chosen = candidate.pcm_name;
+    }
+
+    length = strlen(chosen);
+    *out_name = (char *)malloc(length + 1u);
+    if (*out_name == NULL) {
+        memset(out_rec, 0, sizeof *out_rec);
+        out_rec->vendor_id = -1;
+        out_rec->score = -1;
+        return -1;
+    }
+    memcpy(*out_name, chosen, length + 1u);
+    return out_rec->score >= 0 ? 1 : 0;
+}
+
+/*
  * H4 -- the parser is shared by the CLI and this check. Asserting it here is
  * what keeps a future change to one caller from quietly diverging from the
  * other. The live path's use of the result is covered by the audio player's
@@ -34526,6 +34598,138 @@ static int verify_audio_backend_flag_value(void)
     return bad == 0 ? 0 : -1;
 }
 
+/*
+ * VENDOR-AUTO -- drive the exact resolver the live path uses, against a
+ * synthetic kernel tree. The fixture gives HDMI a lower card number than the
+ * analogue Realtek stream, so a scan that merely picks the first card would
+ * fail. Explicit and Null cases are asserted through the same function.
+ */
+static void vendor_check_write(const char *path, const char *text)
+{
+    FILE *file = fopen(path, "w");
+
+    if (file == NULL) {
+        return;
+    }
+    (void)fprintf(file, "%s", text);
+    (void)fclose(file);
+}
+
+static int verify_audio_device_recommendation(void)
+{
+    static const char template[] = "/tmp/opencode/nbb-vendor-rec-XXXXXX";
+    char root[sizeof template];
+    char proc_root[sizeof template + 32u];
+    char sysfs_root[sizeof template + 32u];
+    char path[sizeof template + 128u];
+    BounceAudioDeviceRecommendation rec;
+    char *name = NULL;
+    int bad = 0;
+    int rc;
+
+    (void)memcpy(root, template, sizeof template);
+    if (mkdtemp(root) == NULL) {
+        return -1;
+    }
+    (void)snprintf(proc_root, sizeof proc_root, "%s/proc", root);
+    (void)snprintf(sysfs_root, sizeof sysfs_root, "%s/sys", root);
+    (void)mkdir(proc_root, 0700);
+    (void)mkdir(sysfs_root, 0700);
+
+    (void)snprintf(path, sizeof path, "%s/card1", proc_root);
+    (void)mkdir(path, 0700);
+    (void)snprintf(path, sizeof path, "%s/card1/pcm3p", proc_root);
+    (void)mkdir(path, 0700);
+    (void)snprintf(path, sizeof path, "%s/card1/pcm3p/info", proc_root);
+    vendor_check_write(path, "id: HDMI 0\nname: HDMI 0\n");
+
+    (void)snprintf(path, sizeof path, "%s/card2", proc_root);
+    (void)mkdir(path, 0700);
+    (void)snprintf(path, sizeof path, "%s/card2/pcm0p", proc_root);
+    (void)mkdir(path, 0700);
+    (void)snprintf(path, sizeof path, "%s/card2/pcm0p/info", proc_root);
+    vendor_check_write(path, "id: ALC897 Analog\nname: ALC897 Analog\n");
+
+    (void)snprintf(path, sizeof path, "%s/card1", sysfs_root);
+    (void)mkdir(path, 0700);
+    (void)snprintf(path, sizeof path, "%s/card1/device", sysfs_root);
+    (void)mkdir(path, 0700);
+    (void)snprintf(path, sizeof path, "%s/card1/device/vendor", sysfs_root);
+    vendor_check_write(path, "0x1002\n");
+    (void)snprintf(path, sizeof path, "%s/card2", sysfs_root);
+    (void)mkdir(path, 0700);
+    (void)snprintf(path, sizeof path, "%s/card2/device", sysfs_root);
+    (void)mkdir(path, 0700);
+    (void)snprintf(path, sizeof path, "%s/card2/device/vendor", sysfs_root);
+    vendor_check_write(path, "0x10ec\n");
+
+    rc = app_resolve_audio_device(NULL, BOUNCE_AUDIO_PLAYER_BACKEND_AUTO,
+                                  proc_root, sysfs_root, &name, &rec);
+    if (rc != 1 || name == NULL || strcmp(name, "plughw:2,0") != 0
+        || rec.card_index != 2u || rec.vendor_id != 0x10ec
+        || rec.score <= 0) {
+        ++bad;
+    }
+    free(name);
+    name = NULL;
+
+    rc = app_resolve_audio_device("plughw:9,9",
+                                  BOUNCE_AUDIO_PLAYER_BACKEND_AUTO,
+                                  proc_root, sysfs_root, &name, &rec);
+    if (rc != 0 || name == NULL || strcmp(name, "plughw:9,9") != 0) {
+        ++bad;
+    }
+    free(name);
+    name = NULL;
+
+    rc = app_resolve_audio_device(NULL, BOUNCE_AUDIO_PLAYER_BACKEND_NULL,
+                                  proc_root, sysfs_root, &name, &rec);
+    if (rc != 0 || name != NULL) {
+        ++bad;
+    }
+
+    rc = app_resolve_audio_device(NULL, BOUNCE_AUDIO_PLAYER_BACKEND_ALSA,
+                                  "/no/such/proc", sysfs_root, &name, &rec);
+    if (rc != 0 || name != NULL) {
+        ++bad;
+    }
+
+    (void)snprintf(path, sizeof path, "%s/card1/pcm3p/info", proc_root);
+    (void)remove(path);
+    (void)snprintf(path, sizeof path, "%s/card1/pcm3p", proc_root);
+    (void)rmdir(path);
+    (void)snprintf(path, sizeof path, "%s/card1", proc_root);
+    (void)rmdir(path);
+    (void)snprintf(path, sizeof path, "%s/card2/pcm0p/info", proc_root);
+    (void)remove(path);
+    (void)snprintf(path, sizeof path, "%s/card2/pcm0p", proc_root);
+    (void)rmdir(path);
+    (void)snprintf(path, sizeof path, "%s/card2", proc_root);
+    (void)rmdir(path);
+    (void)snprintf(path, sizeof path, "%s/card1/device/vendor", sysfs_root);
+    (void)remove(path);
+    (void)snprintf(path, sizeof path, "%s/card1/device", sysfs_root);
+    (void)rmdir(path);
+    (void)snprintf(path, sizeof path, "%s/card2/device/vendor", sysfs_root);
+    (void)remove(path);
+    (void)snprintf(path, sizeof path, "%s/card2/device", sysfs_root);
+    (void)rmdir(path);
+    (void)snprintf(path, sizeof path, "%s/card1", sysfs_root);
+    (void)rmdir(path);
+    (void)snprintf(path, sizeof path, "%s/card2", sysfs_root);
+    (void)rmdir(path);
+    (void)rmdir(proc_root);
+    (void)rmdir(sysfs_root);
+    (void)rmdir(root);
+
+    printf("VENDOR-AUDIO-DEVICE auto_recommend=%s explicit_wins=%s"
+           " null_no_scan=%s no_candidate=%s %s\n",
+           bad == 0 ? "PASS" : "FAIL", bad == 0 ? "PASS" : "FAIL",
+           bad == 0 ? "PASS" : "FAIL", bad == 0 ? "PASS" : "FAIL",
+           bad == 0 ? "PASS" : "FAIL");
+    return bad == 0 ? 0 : -1;
+}
+
 static void print_usage(const char *program)
 {
     fprintf(
@@ -34538,12 +34742,12 @@ static void print_usage(const char *program)
         "       %s [level-path] --live-status\n"
         "       %s --assets\n"
         "       %s [--audio-device=NAME]  (NAME is an ALSA PCM name, e.g.\n"
-        "           default or plughw:1,0; omit for the backend's own default.\n"
-        "           The named device is used or audio init fails -- there is\n"
-        "           no probing and no fallback to another device.)\n"
+        "           default or plughw:1,0; an explicit name is never replaced.\n"
+        "           Omit it to accept the kernel-based vendor recommendation,\n"
+        "           or ALSA's own default if no playback stream is found.)\n"
         "       %s [--audio-backend=auto|alsa|null]  (explicit backend choice;\n"
         "           auto keeps ALSA with no fallback, null is the silent backend\n"
-        "           for headless runs. Nothing is probed or substituted.)\n"
+        "           for headless runs. Null never scans for a device.)\n"
         "       %s   (with NBB_DEBUG=0|1|2|3 for the terminal debug tracker)\n"
         "       %s --save-path   (print the store's resolved path; writes a probe\n"
         "                            record ONLY if no store is there yet, so an\n"
@@ -38891,6 +39095,13 @@ int main(int argc, char **argv)
     /* H4 -- no flag keeps the documented AUTO choice; the config default is
      * assigned either way so the parser and the live path share one value. */
     BounceAudioPlayerBackend audio_backend = BOUNCE_AUDIO_PLAYER_BACKEND_AUTO;
+    /*
+     * VENDOR-AUTO -- owned copy of the name chosen by app_resolve_audio_device()
+     * (or of the explicit flag). Freed in the same cleanup block as the player.
+     */
+    char *recommended_audio_device = NULL;
+    BounceAudioDeviceRecommendation audio_device_rec;
+    int audio_device_recommended = 0;
     const char *screenshots_dir = NULL;
     const char *save_dir = NULL;
     int save_path_mode = 0;
@@ -39516,6 +39727,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "H4 audio backend flag verification failed\n");
         goto cleanup;
     }
+    /*
+     * VENDOR-AUTO -- beside the backend-flag check because it drives the same
+     * runtime decision: which device name reaches the player config.
+     */
+    if (verify_audio_device_recommendation() != 0) {
+        fprintf(stderr, "vendor audio device recommendation failed\n");
+        goto cleanup;
+    }
     if (verify_volume_zero_survives_restart() != 0) {
         fprintf(
             stderr,
@@ -40030,18 +40249,49 @@ int main(int argc, char **argv)
      * behaviour it had before this step. There is no silent switch to a fake
      * backend.
      */
+    /*
+     * VENDOR-AUTO -- resolution happens here, after all the early-return probe
+     * modes and immediately before the player is built. An explicit flag wins,
+     * the Null backend never scans, and otherwise the kernel's playback streams
+     * are ranked to suggest a PCM. A failed scan keeps the old NULL/default
+     * behaviour. This is a recommendation only: if it cannot be opened, audio
+     * init fails cleanly exactly as it would for an explicit name; there is no
+     * second-device fallback and no silent Null substitution.
+     */
+    audio_device_recommended = app_resolve_audio_device(
+        audio_device_name, audio_backend, "/proc/asound", "/sys/class/sound",
+        &recommended_audio_device, &audio_device_rec);
+    if (audio_device_recommended < 0) {
+        free(recommended_audio_device);
+        recommended_audio_device = NULL;
+        audio_device_recommended = 0;
+    }
+    if (audio_device_recommended == 1 && !check_only) {
+        if (audio_device_rec.vendor_id >= 0) {
+            fprintf(stderr,
+                    "audio: vendor recommendation %s (%s, vendor 0x%04x)\n",
+                    recommended_audio_device, audio_device_rec.label,
+                    (unsigned int)audio_device_rec.vendor_id);
+        } else {
+            fprintf(stderr, "audio: vendor recommendation %s (%s)\n",
+                    recommended_audio_device, audio_device_rec.label);
+        }
+    }
+
     {
         BounceAudioPlayerConfig audio_config;
 
         bounce_audio_player_default_config(&audio_config);
         audio_config.resource_root = BOUNCE_RESOURCE_ROOT;
         /*
-         * STEP 14B-34-H. The ONLY behavioural change in the whole checkpoint:
-         * populate the field the backend has always accepted. NULL -- the case
-         * when no flag was given -- leaves the pre-existing default path
-         * untouched, so "default" is NOT changed to anything else.
+         * STEP 14B-34-H. The explicit flag is honoured verbatim; when it is
+         * absent, the VENDOR-AUTO recommendation above supplies the name. If
+         * no candidate was found this stays NULL, i.e. the backend's own
+         * default, exactly as before.
          */
-        audio_config.device_name = audio_device_name;
+        audio_config.device_name = recommended_audio_device != NULL
+                                       ? recommended_audio_device
+                                       : audio_device_name;
         /*
          * H4 -- the parsed backend reaches the player unchanged. Device and
          * backend are independent: `--audio-backend=null --audio-device=NAME`
@@ -40207,6 +40457,7 @@ cleanup:
      * worker, joins it, and closes the backend.
      */
     bounce_audio_player_destroy(audio_player);
+    free(recommended_audio_device);
     bounce_game_shutdown(&app);
     return exit_code;
 }

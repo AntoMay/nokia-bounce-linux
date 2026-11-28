@@ -108,7 +108,7 @@ asset paths relative to it:
 ### Audio backend
 
 The native player decodes the original `sounds/*.ott` events and writes PCM to
-the selected backend. The choice is explicit; nothing is probed or substituted:
+the selected backend. The backend choice is explicit:
 
 ```
 ./native/app/bounce_vertical_slice --audio-backend=auto    # ALSA; no fallback (default)
@@ -117,8 +117,22 @@ the selected backend. The choice is explicit; nothing is probed or substituted:
 ./native/app/bounce_vertical_slice --audio-device=plughw:1,0
 ```
 
-`auto` and `alsa` fail audio init cleanly when the requested ALSA device cannot
-be opened; the game keeps running without sound. `null` is selected only when
+**Vendor/device auto-recommendation (Linux).** With no `--audio-device`, the game
+reads playback stream information the kernel already publishes
+(`/proc/asound/cardN/pcmMp/info` and `/sys/class/sound/cardN/device/vendor`) and
+suggests one PCM, e.g. `audio: vendor recommendation plughw:2,0 (ALC897 Analog,
+vendor 0x10ec)`. Analogue, headphone, speaker and USB streams rank above HDMI /
+DisplayPort / S/PDIF; loopback and virtual streams are rejected. PCI/USB vendor
+IDs from a known audio-silicon maker add a small bonus but never demote a device.
+This is a **recommendation, not a probe or a fallback**: nothing is opened to
+test it, no second device is tried if it fails, and `--audio-device=NAME` always
+wins verbatim. If no stream is found, ALSA's own `default` is used as before.
+`--audio-backend=null` never scans. Ranking is covered by
+`make -C native/app check-audio-device-recommend`, which uses a synthetic
+kernel tree and opens no device.
+
+`auto` and `alsa` fail audio init cleanly when the selected device cannot be
+opened; the game keeps running without sound. `null` is selected only when
 asked for by name (tests and headless runs), never as an automatic fallback.
 The two flags are independent: a device name is ignored by the `null` backend.
 
