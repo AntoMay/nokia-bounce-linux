@@ -346,6 +346,17 @@ static int record3_decode(const unsigned char *payload, uint32_t size,
     tile_count = payload[offset++];
     if (tile_count > BOUNCE_PERSISTENCE_RECORD3_MAX_TILE_DELTAS)
         return 0; /* Java's write path cannot produce this. */
+    /*
+     * Validate the declared length against BOTH counts before reading any
+     * variable-length field. The old order read the tile deltas and the thorn
+     * records first and only compared `size` with the expected length at the
+     * end, so a record declaring a large count inside a short payload could
+     * walk past the declared payload (and, with a large earlier directory
+     * entry, past the static buffer). There is no useful partial decode here:
+     * a wrong length is a rejection, exactly as it was at the old final check.
+     */
+    if (size < offset + 1u + 5u * tile_count + 8u)
+        return 0; /* thorn count byte plus the trailing Java magic */
     for (i = 0u; i < tile_count; ++i) {
         out->tile_deltas[i].row = get_be16(payload + offset);
         offset += 2u;
@@ -357,6 +368,14 @@ static int record3_decode(const unsigned char *payload, uint32_t size,
 
     thorn_count = payload[offset++];
     if (thorn_count > BOUNCE_PERSISTENCE_RECORD3_MAX_DYN_THORNS)
+        return 0;
+
+    /*
+     * The same exact-length rule as the old final check, but BEFORE the loop:
+     * once this passes, every byte the loop touches is inside the payload.
+     */
+    expected = bounce_persistence_record3_payload_size(tile_count, thorn_count);
+    if (expected == 0u || size != expected)
         return 0;
     for (i = 0u; i < thorn_count; ++i) {
         out->dyn_thorns[i].w_x = get_be16(payload + offset);
@@ -1687,6 +1706,7 @@ int bounce_persistence_verify(void)
      * V7  a truncated Record 3 payload is rejected
      * V8  a wrong Java magic is rejected
      * V9  an impossible count is rejected without an oversized allocation
+     * V10 an inflated count is rejected before the variable-length loops read it
      */
     {
         static BouncePersistenceRecord3 r3;
@@ -2109,6 +2129,75 @@ int bounce_persistence_verify(void)
             || back.tile_delta_count != r3.tile_delta_count
             || back.dyn_thorn_count != r3.dyn_thorn_count)
             goto done;
+
+        /* --- V10: an inflated count is rejected BEFORE the variable-length
+         * loops run. V7 only shortened a whole record; here the payload length
+         * stays legal and one count is inflated in place, which is the shape
+         * that used to read past the declared payload. Both guards are covered:
+         * a huge tile count (checked before the tile loop) and a huge thorn
+         * count (checked before the thorn loop). --- */
+        {
+            const uint32_t count_at[2] = {
+                BOUNCE_PERSISTENCE_RECORD3_PREFIX_SIZE,
+                BOUNCE_PERSISTENCE_RECORD3_PREFIX_SIZE + 1u + 5u * 3u
+            };
+            const unsigned char bad_count[2] = {
+                (unsigned char)BOUNCE_PERSISTENCE_RECORD3_MAX_TILE_DELTAS,
+                (unsigned char)BOUNCE_PERSISTENCE_RECORD3_MAX_DYN_THORNS
+            };
+            uint32_t case_index;
+            BouncePersistenceRecord3 fixture = r3;
+
+            /*
+             * The lives-cases block above reuses r3 with both counts at zero,
+             * so the fixture here needs its own counts to leave room for the
+             * inflated byte inside a legal-length payload.
+             */
+            fixture.tile_delta_count = 3u;
+            fixture.dyn_thorn_count = 2u;
+            if (bounce_persistence_save_record3(&fixture) != 0)
+                goto done;
+            for (case_index = 0u; case_index < 2u; ++case_index) {
+                uint32_t at;
+
+                if (resolve_path(path, sizeof path) != 0)
+                    goto done;
+                rf = fopen(path, "rb");
+                if (rf == NULL)
+                    goto done;
+                got = (uint32_t) fread(probe, 1u, sizeof probe, rf);
+                (void) fclose(rf);
+                if (!container_find_record(
+                        probe,
+                        got,
+                        BOUNCE_PERSISTENCE_RECORD_SNAPSHOT,
+                        &pl,
+                        &pl_size))
+                    goto done;
+                at = (uint32_t)(pl - probe);
+                if (count_at[case_index] >= pl_size)
+                    goto done;
+                rf = fopen(path, "r+b");
+                if (rf == NULL)
+                    goto done;
+                if (fseek(rf, (long)(at + count_at[case_index]), SEEK_SET) != 0
+                    || fputc(bad_count[case_index], rf) == EOF) {
+                    (void)fclose(rf);
+                    goto done;
+                }
+                if (fclose(rf) != 0)
+                    goto done;
+                if (bounce_persistence_load_record3(&back, &present) != 0
+                    || present)
+                    goto done;
+                /* Restore the fixture so the next case sees the same payload. */
+                if (bounce_persistence_save_record3(&fixture) != 0)
+                    goto done;
+            }
+            /* Leave the store with the fixture the later checks expect. */
+            if (bounce_persistence_save_record3(&r3) != 0)
+                goto done;
+        }
 
         /*
          * Java's WriteToStore() writes records 1 and 2 and never touches record

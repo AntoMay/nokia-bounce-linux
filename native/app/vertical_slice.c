@@ -383,6 +383,9 @@ static int app_load_level001(BounceApp *app, const char *level_path)
  * X11 runtime deliberately stays on the UI 6 gameplay-entry screen because
  * this milestone must not add a renderer screen.
  */
+/* C1: forward declaration; the definition sits beside the end-of-gameplay seam. */
+static void app_end_canonical_gameplay(BounceApp *app);
+
 static int app_advance_gameplay_entry_to_level_loaded(BounceApp *app)
 {
     int level_id;
@@ -8557,6 +8560,33 @@ static int app_begin_canonical_gameplay(BounceApp *app)
     if (app->flow.state != BOUNCE_APP_STATE_GAMEPLAY_ENTRY
         || app->flow.menu.pending_action != BOUNCE_MENU_ACTION_START_LEVEL)
         return 0;
+
+    /*
+     * C1 -- A FRESH ENTRY MUST DROP A LIVE SESSION HELD ACROSS FOCUS LOSS.
+     *
+     * app_apply_focus_lost() deliberately keeps level/runtime/player alive so
+     * that Continue can resume the same canvas (G1, K == 1). Only
+     * app_begin_resume_from_menu() consumed that flag, so choosing New Game
+     * instead left the runtime installed; stage 1 then hit
+     * bounce_game_load_level_entry()'s `game->runtime != NULL` guard, returned
+     * -1, and the frame loop turned it into `failed = 1` -- a hard exit.
+     *
+     * This is the single seam that starts the staged chain for every fresh
+     * entry (direct New Game and level-list SELECT alike), so it is the right
+     * place to enforce the ownership invariant: a chain that loads a level
+     * may not start while an older level is still owned. Releasing here also
+     * clears the flag when the player chose a Record 3 Continue after a focus
+     * loss, which is correct because that route reloads the level too.
+     *
+     * The live-session Continue route does NOT reach this function: its flow
+     * is already at LEVEL_LOADED with phase GAMEPLAY_ACTIVATED, so the guard
+     * above returns before this block. Nothing is released for the route that
+     * needs the in-memory session to survive.
+     */
+    if (app->live_session_resume) {
+        app->live_session_resume = false;
+        app_end_canonical_gameplay(app);
+    }
 
     /*
      * D-19 -- CLEAR THE HELD-KEY STATE ON THE MENU -> GAMEPLAY EDGE.
@@ -36238,6 +36268,72 @@ static int verify_persistence_flow_body(void)
         }
         printf("FOCUS-LOSS e.java:473-480 gate=H_only held_key_cleared=yes"
                " returns_to_menu=yes store_untouched=yes PASS\n");
+    }
+
+    /*
+     * C1 -- FOCUS LOSS THEN NEW GAME MUST NOT HARD-EXIT.
+     *
+     * A live session is retained across hideNotify so Continue can resume the
+     * same canvas. Choosing New Game instead must drop that session before the
+     * staged chain tries to load a level; otherwise the ownership guard in
+     * bounce_game_load_level_entry() fails and the frame loop sets failed = 1.
+     * The assertion below is on the production seam itself, not on a simulated
+     * flow state: the same app_update_production_game() the frame loop calls,
+     * reached through the same two UI presses a player makes.
+     */
+    {
+        BounceApp fresh;
+
+        memset(&fresh, 0, sizeof fresh);
+        if (bounce_game_init(&fresh) != 0
+            || drive_app_to_gameplay_entry_start_level(&fresh) != 0
+            || app_update_production_game(&fresh) != 0
+            || !app_canonical_gameplay_active(&fresh)) {
+            fprintf(stderr, "C1: could not reach canonical gameplay\n");
+            bounce_game_shutdown(&fresh);
+            return -1;
+        }
+        if (app_apply_focus_lost(&fresh) != 1
+            || fresh.flow.state != BOUNCE_APP_STATE_MENU
+            || !fresh.live_session_resume
+            || fresh.level == NULL
+            || fresh.runtime == NULL) {
+            bounce_game_shutdown(&fresh);
+            return -1;
+        }
+        /* SELECT the New Game row: it is row 1 when Continue is offered,
+         * row 0 otherwise. Do not navigate to it -- the highlight after the
+         * menu transition depends on the store the fixture inherited. */
+        fresh.flow.menu.selected_index =
+            fresh.flow.menu.continue_available ? 1u : 0u;
+        if (bounce_ui_shell_handle_press(
+                &fresh.flow, BOUNCE_UI_INPUT_SELECT) != 0
+            || bounce_game_sync_ui_state(&fresh) != 0
+            || fresh.flow.state != BOUNCE_APP_STATE_GAMEPLAY_ENTRY
+            || fresh.flow.menu.pending_action
+                != BOUNCE_MENU_ACTION_START_LEVEL) {
+            bounce_game_shutdown(&fresh);
+            return -1;
+        }
+        if (app_update_production_game(&fresh) != 0
+            || !app_canonical_gameplay_active(&fresh)
+            || fresh.live_session_resume
+            || fresh.level == NULL
+            || fresh.runtime == NULL
+            || fresh.level_id != BOUNCE_APP_FIRST_LEVEL_ID) {
+            fprintf(stderr,
+                    "C1: focus-loss New Game failed rc-check=%d level=%p"
+                    " runtime=%p flag=%d\n",
+                    (int)(app_canonical_gameplay_active(&fresh) != 0),
+                    (void *)fresh.level,
+                    (void *)fresh.runtime,
+                    (int)fresh.live_session_resume);
+            bounce_game_shutdown(&fresh);
+            return -1;
+        }
+        bounce_game_shutdown(&fresh);
+        printf("C1 focus-loss-new-game staged_start=PASS"
+               " live_session_released=yes\n");
     }
 
     {
