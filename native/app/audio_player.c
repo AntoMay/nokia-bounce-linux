@@ -655,13 +655,17 @@ int bounce_audio_player_null_reset_peak(BounceAudioPlayer *player)
     return 0;
 }
 
-/* Absolute deadline `timeout_ms` from now, for the drain wait. */
-static void bounce_audio_player_deadline(struct timespec *when,
-                                         unsigned int timeout_ms)
+/* Absolute deadline `timeout_ms` from now, for the drain wait.
+ * L5/M2 -- a failed clock read must not leave an uninitialised deadline: the
+ * caller turns that into a DISCARD instead of waiting on garbage. */
+static int bounce_audio_player_deadline(struct timespec *when,
+                                        unsigned int timeout_ms)
 {
     struct timespec now;
 
-    (void)clock_gettime(CLOCK_REALTIME, &now);
+    if (clock_gettime(CLOCK_REALTIME, &now) != 0) {
+        return -1;
+    }
     when->tv_sec = now.tv_sec + (time_t)(timeout_ms / 1000u);
     when->tv_nsec = now.tv_nsec
                   + (long)((timeout_ms % 1000u) * 1000000u);
@@ -669,11 +673,18 @@ static void bounce_audio_player_deadline(struct timespec *when,
         when->tv_sec += 1;
         when->tv_nsec -= 1000000000L;
     }
+    return 0;
 }
 
-void bounce_audio_player_destroy(BounceAudioPlayer *player)
+void bounce_audio_player_destroy_with_stats(BounceAudioPlayer *player,
+                                            BounceAudioPlayerStats *out)
 {
     unsigned int i;
+    /* M2 -- DRAIN+0 is DISCARD. Zero is "do not wait", never "wait forever". */
+    int wait_for_drain
+        = player != NULL
+          && player->shutdown == BOUNCE_AUDIO_PLAYER_SHUTDOWN_DRAIN
+          && player->drain_timeout_ms > 0u;
 
     if (player == NULL) {
         return;
@@ -686,30 +697,36 @@ void bounce_audio_player_destroy(BounceAudioPlayer *player)
     player->stop = 1;
     player->stats.accepting = 0;
 
-    if (player->shutdown == BOUNCE_AUDIO_PLAYER_SHUTDOWN_DISCARD) {
-        /* IMPLEMENTATION POLICY: abandon queued audio so shutdown never waits. */
+    if (!wait_for_drain) {
+        /* DISCARD (and DRAIN with a zero timeout): abandon queued audio so
+         * shutdown never waits for sounds nobody asked to keep. */
         for (i = 0u; i < BOUNCE_AUDIO_PLAYER_QUEUE_CAPACITY; i++) {
             if (i < player->count) {
                 player->stats.discarded_on_shutdown++;
             }
         }
         player->count = 0u;
-    } else if (player->drain_timeout_ms > 0u) {
+    } else {
         /* DRAIN: let the worker finish what is queued, up to the declared
          * timeout, so shutdown cannot hang on a stuck device. */
         struct timespec deadline;
 
-        bounce_audio_player_deadline(&deadline, player->drain_timeout_ms);
-        while (player->count > 0u) {
+        if (bounce_audio_player_deadline(
+                &deadline, player->drain_timeout_ms) != 0) {
+            wait_for_drain = 0; /* no trustworthy deadline: discard instead */
+        }
+        while (wait_for_drain && player->count > 0u) {
             if (pthread_cond_timedwait(&player->cond, &player->mutex, &deadline)
                 != 0) {
                 break; /* Timed out: stop waiting, then discard. */
             }
         }
-        for (i = 0u; i < player->count; i++) {
-            player->stats.discarded_on_shutdown++;
+        if (!wait_for_drain || player->count > 0u) {
+            for (i = 0u; i < player->count; i++) {
+                player->stats.discarded_on_shutdown++;
+            }
+            player->count = 0u;
         }
-        player->count = 0u;
     }
     (void)pthread_mutex_unlock(&player->mutex);
 
@@ -722,13 +739,35 @@ void bounce_audio_player_destroy(BounceAudioPlayer *player)
         (void)pthread_join(player->worker, NULL);
     }
 
-    /* 4. The backend is now guaranteed idle. */
+    /*
+     * 4. M2 -- the worker has handed everything to the backend, but ALSA still
+     * holds PCM in its own buffer. close() drops that buffer, so a DRAIN that
+     * never calls drain() loses the sound in flight. Do it here, after the join
+     * and before close. DISCARD deliberately skips it: a discarded sound must
+     * not be flushed out of the device afterwards.
+     */
+    if (wait_for_drain
+        && player->backend.state != NULL
+        && bounce_audio_backend_is_complete(&player->backend)) {
+        (void)pthread_mutex_lock(&player->mutex);
+        player->stats.drains_called++;
+        if (player->backend.drain(&player->backend)
+            != BOUNCE_AUDIO_BACKEND_OK) {
+            player->stats.drain_errors++;
+        }
+        (void)pthread_mutex_unlock(&player->mutex);
+    }
+
+    /* 5. The backend is now guaranteed idle. */
     bounce_audio_player_close_backend(player);
     player->running = 0;
 
     for (i = 0u; i < BOUNCE_AUDIO_PLAYER_QUEUE_CAPACITY; i++) {
         free(player->slots[i].pcm);
         player->slots[i].pcm = NULL;
+    }
+    if (out != NULL) {
+        *out = player->stats;
     }
     if (player->cond_ready) {
         (void)pthread_cond_destroy(&player->cond);
@@ -737,4 +776,9 @@ void bounce_audio_player_destroy(BounceAudioPlayer *player)
         (void)pthread_mutex_destroy(&player->mutex);
     }
     free(player);
+}
+
+void bounce_audio_player_destroy(BounceAudioPlayer *player)
+{
+    bounce_audio_player_destroy_with_stats(player, NULL);
 }

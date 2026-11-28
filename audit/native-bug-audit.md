@@ -163,6 +163,20 @@ stderr) plus an ASan/UBSan run for anything touching memory or save data.
 - **H4 (owner request, not in the original list)** — `--audio-backend=auto|alsa|null`
   is parsed strictly and wired to `BounceAudioPlayerConfig.backend`. No probing
   and no implicit Null fallback were added; usage and README document it.
-- Remaining from the original list: M2–M5 and LOW items. ASan still reports the
-  pre-existing 2,838-byte fixture leak (M3); no new sanitizer finding remains.
+- **M2** — `bounce_audio_player_destroy()` now treats DRAIN+0 as DISCARD, uses a
+  checked `clock_gettime()` deadline, and calls `backend.drain()` exactly once
+  after the join and before close, for DRAIN only. `destroy_with_stats()` exposes
+  the final counters; `check-audio-player` asserts discard, drain call and drain
+  error counts for all three shutdown configurations.
+- **M3 / M4** — all three process-exit edges (XK_q, menu Exit, window close)
+  capture before writing through `app_capture_snapshot_for_exit()`. That helper
+  derives b1 from GAMEPLAY when `live_session_resume` marks a session retained
+  by hideNotify, and otherwise leaves the sticky record untouched. The new
+  `M3/M4/M5` check plants a stale record after the live values so both old
+  paths would fail it.
+- **M5** — `app_ui_input_from_source()` maps `BOUNCE_INPUT_SOURCE_KP_CONFIRM`
+  (numpad 5) to SELECT, joining the producer in `input_state.c` to the menu's
+  consumer. The same check asserts both ends.
+- Remaining from the original list: LOW items only. ASan still reports the
+  pre-existing 2,838-byte fixture leak (L3); no new sanitizer finding remains.
   Audibility is still NOT PROVEN without an openable ALSA device.

@@ -315,6 +315,21 @@ static void test_overflow_policy(const char *resource_root)
     (void)bounce_audio_player_destroy(player);
 }
 
+/*
+ * M2 -- fill the ring well past capacity so the queue is still non-empty at
+ * the instant destroy() runs. Without this the shutdown counters would be
+ * vacuous: a fast worker could have consumed everything before the destroyer
+ * ever looked.
+ */
+static void enqueue_shutdown_burst(void)
+{
+    unsigned int i;
+
+    for (i = 0u; i < BOUNCE_AUDIO_PLAYER_QUEUE_CAPACITY * 32u; ++i) {
+        (void)bounce_audio_event_emit(BOUNCE_AUDIO_EVENT_POP);
+    }
+}
+
 static void test_shutdown_policies(const char *resource_root)
 {
     BounceAudioPlayer *player;
@@ -328,26 +343,51 @@ static void test_shutdown_policies(const char *resource_root)
     expect(player != NULL, "DISCARD player created");
     if (player != NULL) {
         (void)bounce_audio_player_attach_sink(player);
-        (void)bounce_audio_event_emit(BOUNCE_AUDIO_EVENT_PICKUP);
-        (void)bounce_audio_event_emit(BOUNCE_AUDIO_EVENT_PICKUP);
-        (void)bounce_audio_player_destroy(player);
-        expect(1, "DISCARD shutdown joined the worker and returned");
+        enqueue_shutdown_burst();
+        bounce_audio_player_destroy_with_stats(player, &stats);
+        expect(stats.discarded_on_shutdown > 0ull,
+               "DISCARD abandons queued work");
+        expect(stats.drains_called == 0ull,
+               "DISCARD never flushes the device afterwards");
+        expect(stats.drain_errors == 0ull, "DISCARD has no drain errors");
     }
 
-    /* DRAIN with a bounded timeout: must return, never hang. */
+    /*
+     * M2 -- DRAIN with timeout 0 used to skip BOTH the discard and the wait:
+     * the worker drained the entire queue and join() waited forever. It must
+     * have DISCARD semantics now: queued work is counted as discarded and the
+     * backend is not drained.
+     */
+    player = make_player(resource_root, BOUNCE_AUDIO_PLAYER_BACKEND_NULL,
+                         BOUNCE_AUDIO_PLAYER_SHUTDOWN_DRAIN, 0u);
+    expect(player != NULL, "DRAIN+0 player created");
+    if (player != NULL) {
+        (void)bounce_audio_player_attach_sink(player);
+        enqueue_shutdown_burst();
+        bounce_audio_player_destroy_with_stats(player, &stats);
+        expect(stats.discarded_on_shutdown > 0ull,
+               "DRAIN+0 discards like DISCARD, not an unbounded drain");
+        expect(stats.drains_called == 0ull,
+               "DRAIN+0 does not call backend.drain()");
+    }
+
+    /* DRAIN with a bounded timeout: must return, never hang, and flush. */
     player = make_player(resource_root, BOUNCE_AUDIO_PLAYER_BACKEND_NULL,
                          BOUNCE_AUDIO_PLAYER_SHUTDOWN_DRAIN, 250u);
     expect(player != NULL, "DRAIN player created");
     if (player != NULL) {
         (void)bounce_audio_player_attach_sink(player);
-        (void)bounce_audio_event_emit(BOUNCE_AUDIO_EVENT_POP);
+        enqueue_shutdown_burst();
         (void)bounce_audio_player_stats(player, &stats);
         (void)printf("      ..   accepting before destroy: %d\n",
                      stats.accepting);
-        (void)bounce_audio_player_destroy(player);
-        expect(1, "DRAIN shutdown returned within its bounded timeout");
+        bounce_audio_player_destroy_with_stats(player, &stats);
+        expect(stats.accepting == 0, "DRAIN stops accepting before waiting");
+        expect(stats.drains_called == 1ull,
+               "DRAIN flushes the backend once after the join");
+        expect(stats.drain_errors == 0ull,
+               "the Null backend drains successfully");
     }
-    (void)stats.accepting;
 }
 
 static void test_failure_isolation(const char *resource_root)

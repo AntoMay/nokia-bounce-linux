@@ -9279,6 +9279,33 @@ static void app_persist_resume_snapshot_for_continue(BounceApp *app)
 }
 
 /*
+ * M3/M4 -- CAPTURE AT AN EXIT EDGE, WITH THE FOCUS-LOSS EXCEPTION.
+ *
+ * Three edges leave the process: the menu Exit row, XK_q and the window close.
+ * All three now capture before writing, so a live run can no longer be lost
+ * just because nobody captured on the way to the menu.
+ *
+ * The one case that needs care is hideNotify. app_apply_focus_lost() moves a
+ * LIVE session behind the menu without releasing it and deliberately captures
+ * nothing -- hideNotify is not destroyApp, so the store must stay untouched
+ * at that instant. The session is marked by `live_session_resume`. If the
+ * player then leaves, Java's K is still 1 and its game object still holds the
+ * run, so the record must be derived from GAMEPLAY even though the flow is
+ * showing MENU. Passing MENU here would produce b1 == 0 and lose Continue.
+ */
+static void app_capture_snapshot_for_exit(BounceApp *app)
+{
+    BounceAppState from_state;
+
+    if (app == NULL)
+        return;
+    from_state = app->flow.state;
+    if (from_state == BOUNCE_APP_STATE_MENU && app->live_session_resume)
+        from_state = BOUNCE_APP_STATE_GAMEPLAY;
+    app_capture_resume_snapshot(app, from_state);
+}
+
+/*
  * ===================================================================
  * G-R3-R2 -- CONTINUE availability and the menu-to-resume handoff.
  * ===================================================================
@@ -16165,6 +16192,9 @@ static BounceUiInput app_ui_input_from_source(BounceInputSource source)
         case BOUNCE_INPUT_SOURCE_CONFIRM_RETURN:
         case BOUNCE_INPUT_SOURCE_CONFIRM_KP_ENTER:
         case BOUNCE_INPUT_SOURCE_CONFIRM_SPACE:
+        /* M5 -- numpad 5 already sets input.confirm_start. Without this case
+         * it fell through to OTHER, so the row never received the SELECT. */
+        case BOUNCE_INPUT_SOURCE_KP_CONFIRM:
             return BOUNCE_UI_INPUT_SELECT;
         case BOUNCE_INPUT_SOURCE_QUIT:
             return BOUNCE_UI_INPUT_EXIT;
@@ -29883,8 +29913,17 @@ static int x11_dispatch_event(
                      * command, so a path that is not the menu command is not
                      * destroyApp.
                      */
-                    if (app->flow.state == BOUNCE_APP_STATE_MENU)
+                    if (app->flow.state == BOUNCE_APP_STATE_MENU) {
+                        /*
+                         * M4 -- a session retained by hideNotify is still
+                         * live here. app_capture_snapshot_for_exit() rewrites
+                         * the in-memory snapshot from GAMEPLAY in that case;
+                         * on every other menu arrival it leaves the sticky
+                         * record untouched, as before.
+                         */
+                        app_capture_snapshot_for_exit(app);
                         app_write_resume_snapshot(app);
+                    }
                     /*
                      * TUGAS 2b -- the color profile is committed on the same edge.
                      *
@@ -29918,12 +29957,20 @@ static int x11_dispatch_event(
                  * row gets. Without this the profile would survive only if its
                  * change-time write had already succeeded, which would make a
                  * forced quit the one route able to lose it.
+                 *
+                 * M3 -- Record 3 belongs here too. XK_q is a forced exit from
+                 * whatever screen is showing; leaving a mid-level run without
+                 * capturing and writing it is the same loss the window-close
+                 * edge was fixed for. app_capture_snapshot_for_exit() handles
+                 * the focus-loss/MENU case without writing at focus loss.
                  */
                 app_persist_theme(app);
                 /* NATIVE ADDITION -- the keypad setting rides the same route. */
                 app_persist_t9_setting(app);
                 /* G7 -- and so does the volume, which is record 6. */
                 app_persist_volume(app);
+                app_capture_snapshot_for_exit(app);
+                app_write_resume_snapshot(app);
                 context->running = 0;
             } else if (key == XK_Escape) {
                 bool was_canonical_gameplay;
@@ -30271,7 +30318,8 @@ static int x11_dispatch_event(
                  * the same resources, and choosing an in-game destination for a
                  * window close would invent a route the source does not have.
                  */
-                app_capture_resume_snapshot(app, app->flow.state);
+                /* M4 -- same focus-loss exception as the menu Exit row. */
+                app_capture_snapshot_for_exit(app);
                 app_write_resume_snapshot(app);
                 app_persist_theme(app);
                 app_persist_t9_setting(app);
@@ -31027,6 +31075,146 @@ static int instr_open_page(BounceAppFlow *flow)
         }
     }
     return 0;
+}
+
+/*
+ * M3/M4/M5 -- the three exit edges and the numpad SELECT source.
+ *
+ * The two snapshot cases are made DISCRIMINATING by deliberately planting a
+ * stale in-memory record3 after the live values have been set. Both old paths
+ * wrote that stale field verbatim: XK_q wrote no Record 3 at all, and the
+ * menu Exit wrote app->resume_record3 without re-capturing after hideNotify.
+ * A fixture that inherited a fresh capture from the level load would have
+ * passed on the buggy code and proved nothing.
+ */
+static int verify_exit_edges_and_keypad_confirm(void)
+{
+    BounceApp app;
+    BouncePersistenceRecord3 stored;
+    X11PresentationContext context;
+    XEvent event;
+    bool present = false;
+    int bad = 0;
+    int bad_after_m5;
+    int bad_after_m3;
+    bool m5_ok;
+    bool m3_ok;
+    bool m4_ok;
+    unsigned int selection;
+
+    /* M5 -- the producer and the consumer of numpad 5 must meet at SELECT. */
+    if (app_ui_input_from_source(BOUNCE_INPUT_SOURCE_KP_CONFIRM)
+        != BOUNCE_UI_INPUT_SELECT) {
+        ++bad;
+    }
+    memset(&app, 0, sizeof app);
+    if (bounce_game_init(&app) != 0) {
+        return -1;
+    }
+    if (bounce_input_apply_source(
+            &app.input, BOUNCE_INPUT_SOURCE_KP_CONFIRM, true) != 0
+        || !app.input.confirm_start) {
+        ++bad;
+    }
+    bounce_game_shutdown(&app);
+    bad_after_m5 = bad;
+    m5_ok = bad_after_m5 == 0;
+
+    /* M3 -- XK_q from a live level stores THAT run, not a stale record. */
+    if (dispatch_fixture_gameplay(&app) != 0) {
+        return -1;
+    }
+    app.score = 4711;
+    app.lives = 4;
+    app.hoops_scored = 3;
+    memset(&app.resume_record3, 0, sizeof app.resume_record3);
+    app.resume_record3.b1 = (uint8_t)BOUNCE_PERSISTENCE_RECORD3_B1_NONE;
+    app.resume_record3.score = 17;
+    app.resume_record3.lives = 9;
+    if (bounce_persistence_save_record3(&app.resume_record3) != 0) {
+        bounce_game_shutdown(&app);
+        return -1;
+    }
+    dispatch_fixture_context(&context);
+    fill_key_event(&event, KeyPress, 24u, 501u, 100u);
+    if (x11_dispatch_event(&context, &app, &event, XK_q) != 0
+        || context.running != 0) {
+        ++bad;
+    }
+    memset(&stored, 0, sizeof stored);
+    if (bounce_persistence_load_record3(&stored, &present) != 0
+        || !present
+        || stored.b1 != (uint8_t)BOUNCE_PERSISTENCE_RECORD3_B1_IN_LEVEL
+        || stored.score != 4711
+        || stored.lives != 4u) {
+        ++bad;
+    }
+    bounce_game_shutdown(&app);
+    bad_after_m3 = bad;
+    m3_ok = bad_after_m3 == bad_after_m5;
+
+    /*
+     * M4 -- focus loss retains a live level behind the menu. Exiting from
+     * there must capture from GAMEPLAY even though the flow says MENU.
+     */
+    if (dispatch_fixture_gameplay(&app) != 0) {
+        return -1;
+    }
+    app.score = 6021;
+    app.lives = 2;
+    app.hoops_scored = 1;
+    if (app_apply_focus_lost(&app) != 1
+        || app.flow.state != BOUNCE_APP_STATE_MENU
+        || !app.live_session_resume
+        || app.level == NULL) {
+        bounce_game_shutdown(&app);
+        return -1;
+    }
+    memset(&app.resume_record3, 0, sizeof app.resume_record3);
+    app.resume_record3.b1 = (uint8_t)BOUNCE_PERSISTENCE_RECORD3_B1_NONE;
+    app.resume_record3.score = 23;
+    app.resume_record3.lives = 8;
+    if (bounce_persistence_save_record3(&app.resume_record3) != 0) {
+        bounce_game_shutdown(&app);
+        return -1;
+    }
+    for (selection = 0u; selection < BOUNCE_MENU_ROW_COUNT; ++selection) {
+        if (bounce_app_flow_menu_item_enabled(&app.flow, selection)
+            && bounce_app_flow_menu_row_for_selection(
+                   &app.flow, selection) == 6u) {
+            break;
+        }
+    }
+    if (selection == BOUNCE_MENU_ROW_COUNT) {
+        bounce_game_shutdown(&app);
+        return -1;
+    }
+    app.flow.menu.selected_index = selection;
+    dispatch_fixture_context(&context);
+    fill_key_event(&event, KeyPress, 36u, 502u, 100u);
+    if (x11_dispatch_event(&context, &app, &event, XK_Return) != 0
+        || context.running != 0) {
+        ++bad;
+    }
+    memset(&stored, 0, sizeof stored);
+    present = false;
+    if (bounce_persistence_load_record3(&stored, &present) != 0
+        || !present
+        || stored.b1 != (uint8_t)BOUNCE_PERSISTENCE_RECORD3_B1_IN_LEVEL
+        || stored.score != 6021
+        || stored.lives != 2u) {
+        ++bad;
+    }
+    bounce_game_shutdown(&app);
+    m4_ok = bad == bad_after_m3;
+
+    printf("M3/M4/M5 q_snapshot=%s focus_exit_snapshot=%s"
+           " numpad5_select=%s %s\n",
+           m3_ok ? "PASS" : "FAIL",
+           m4_ok ? "PASS" : "FAIL",
+           m5_ok ? "PASS" : "FAIL",
+           bad == 0 ? "PASS" : "FAIL");
+    return bad == 0 ? 0 : -1;
 }
 
 static int verify_instructions_scroll(void)
@@ -39288,6 +39476,15 @@ int main(int argc, char **argv)
      */
     if (verify_x11_dispatch_event() != 0) {
         fprintf(stderr, "x11 dispatch event verification failed\n");
+        goto cleanup;
+    }
+    /*
+     * M3/M4/M5 -- after the dispatcher check because it drives the same
+     * x11_dispatch_event() seam, and after the persistence checks because both
+     * snapshot cases assert on the store that those checks isolated.
+     */
+    if (verify_exit_edges_and_keypad_confirm() != 0) {
+        fprintf(stderr, "exit-edge snapshot / keypad SELECT verification failed\n");
         goto cleanup;
     }
     /*

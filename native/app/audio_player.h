@@ -115,7 +115,8 @@ typedef enum BounceAudioPlayerBackend {
  *
  * DISCARD (the default) drops anything still queued at shutdown, so the game
  * never waits. DRAIN waits up to `drain_timeout_ms` for the worker to finish
- * what is already queued, so a sound in flight is allowed to finish.
+ * what is already queued, so a sound in flight is allowed to finish. DRAIN
+ * with a zero timeout is DISCARD: zero means "do not wait", not "wait forever".
  */
 typedef enum BounceAudioPlayerShutdown {
     BOUNCE_AUDIO_PLAYER_SHUTDOWN_DISCARD = 0,
@@ -129,7 +130,7 @@ typedef struct BounceAudioPlayerConfig {
     /* NULL means the backend's own default, which is ALSA "default". */
     const char *device_name;
     BounceAudioPlayerShutdown shutdown;
-    /* Only consulted for DRAIN. 0 means do not wait. */
+    /* Only consulted for DRAIN. 0 means DISCARD behaviour (do not wait). */
     unsigned int drain_timeout_ms;
 } BounceAudioPlayerConfig;
 
@@ -148,6 +149,12 @@ typedef struct BounceAudioPlayerStats {
     unsigned long long backend_errors;
     /* Events still queued when the worker stopped. */
     unsigned long long discarded_on_shutdown;
+    /*
+     * M2 -- the backend flush at teardown. Only DRAIN with a non-zero timeout
+     * calls backend.drain(), so these are 0 for DISCARD and for DRAIN+0.
+     */
+    unsigned long long drains_called;
+    unsigned long long drain_errors;
     /* 0 while work may be queued, 1 once the player is shutting down. */
     int accepting;
 } BounceAudioPlayerStats;
@@ -293,14 +300,25 @@ int bounce_audio_player_null_peak(const BounceAudioPlayer *player,
 int bounce_audio_player_null_reset_peak(BounceAudioPlayer *player);
 
 /*
- * Stop accepting, wake the worker, join it, close the backend, and free
- * everything. After this returns the player pointer is invalid.
+ * Stop accepting, wake the worker, join it, flush the backend for DRAIN, close
+ * it, and free everything. After this returns the player pointer is invalid.
  *
  * Idempotence: a second call with the same pointer is not supported, so callers
  * must call it exactly once. It performs no blocking device operation of its own
- * beyond the declared drain timeout.
+ * beyond the declared drain timeout; for DRAIN the backend's own drain() runs
+ * after the worker has been joined and before close().
  */
 void bounce_audio_player_destroy(BounceAudioPlayer *player);
+
+/*
+ * M2 -- the same teardown with a FINAL stats snapshot. `destroy()` is this
+ * function with a NULL out-parameter. The snapshot is taken after the join and
+ * the drain but before the player is freed, so discarded_on_shutdown and the
+ * drain counters stay observable; an ordinary stats() call before destroy()
+ * cannot see numbers that are produced by the destroy itself.
+ */
+void bounce_audio_player_destroy_with_stats(BounceAudioPlayer *player,
+                                            BounceAudioPlayerStats *out);
 
 #ifdef __cplusplus
 }
