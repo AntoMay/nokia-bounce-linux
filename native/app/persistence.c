@@ -1078,6 +1078,42 @@ int bounce_persistence_load_t9_enabled(int32_t *out_enabled)
 }
 
 /*
+ * BL-004 / H2 -- PRESENCE-AWARE VOLUME READ.
+ *
+ * Records 4 and 5 can infer absence from a zero value because zero is their
+ * default. Record 6 cannot: 0 is a deliberately chosen mute, and the loader's
+ * contract (absent or invalid => the 100 default) hides that difference. Every
+ * writer that replaces the container needs both facts -- the value to carry
+ * over and whether record 6 existed -- so this private probe returns presence
+ * separately instead of letting a later writer mistake mute for absence.
+ */
+static bool volume_payload(int32_t *out_volume)
+{
+    static unsigned char bytes[BOUNCE_PERSISTENCE_MAX_FILE_SIZE];
+    const unsigned char *payload = NULL;
+    uint32_t payload_size = 0u;
+    uint32_t size = 0u;
+    uint32_t version = 0u;
+
+    if (out_volume == NULL)
+        return false;
+    *out_volume = BOUNCE_AUDIO_VOLUME_DEFAULT;
+    if (read_container(bytes, (uint32_t)sizeof bytes, &size, &version) != 0
+        || version == BOUNCE_PERSISTENCE_VERSION
+        || version != BOUNCE_PERSISTENCE_VERSION2
+        || !container_find_record(
+                bytes, size, BOUNCE_PERSISTENCE_RECORD_VOLUME,
+                &payload, &payload_size)
+        || payload_size != 4u
+        || get_u32(payload) > (uint32_t)INT32_MAX)
+        return false;
+    *out_volume = (int32_t)get_u32(payload);
+    if ((uint32_t)*out_volume > BOUNCE_AUDIO_VOLUME_MAX)
+        *out_volume = (int32_t)BOUNCE_AUDIO_VOLUME_MAX;
+    return true;
+}
+
+/*
  * NATIVE ADDITION -- write the numeric-keypad setting as record 5, preserving
  * records 1, 2, 3 and 4.
  *
@@ -1100,6 +1136,8 @@ int bounce_persistence_save_t9_enabled(int32_t enabled)
     bool have_record3 = false;
     int32_t theme = 0;
     int32_t ok_value = (enabled != 0) ? 1 : 0;
+    int32_t volume = 0;
+    bool have_volume;
     bool ok;
 
     if (bounce_persistence_load(&records12) != 0) {
@@ -1109,6 +1147,8 @@ int bounce_persistence_save_t9_enabled(int32_t enabled)
     (void)bounce_persistence_load_record3(&record3, &have_record3);
     if (bounce_persistence_load_theme_index(&theme) != 0)
         theme = 0;
+    /* H2 -- toggling the keypad must not erase record 6, including mute. */
+    have_volume = volume_payload(&volume);
     /* G4 -- also read and preserve the language setting (record 7). */
     int32_t language = 0;
     bool have_language = false;
@@ -1117,8 +1157,8 @@ int bounce_persistence_save_t9_enabled(int32_t enabled)
         have_language = false;
     }
     ok = write_container(
-        &records12, &record3, have_record3, theme, true, ok_value, true, 0, false,
-        language, have_language) == 0;
+        &records12, &record3, have_record3, theme, true, ok_value, true,
+        volume, have_volume, language, have_language) == 0;
     return ok ? 0 : -1;
 }
 
@@ -1131,39 +1171,17 @@ int bounce_persistence_save_t9_enabled(int32_t enabled)
  */
 int bounce_persistence_load_volume(int32_t *out_volume)
 {
-    static unsigned char bytes[BOUNCE_PERSISTENCE_MAX_FILE_SIZE];
-    const unsigned char *payload = NULL;
-    uint32_t payload_size = 0u;
-    uint32_t size = 0u;
-    uint32_t version = 0u;
-
     if (out_volume == NULL)
         return -1;
 
-    /* The default, applied before anything can fail. */
-    *out_volume = BOUNCE_AUDIO_VOLUME_DEFAULT;
-
-    if (read_container(bytes, (uint32_t)sizeof bytes, &size, &version) != 0)
-        return 0;
-    if (version == BOUNCE_PERSISTENCE_VERSION)
-        return 0; /* A version-1 file has no record 6, correctly absent. */
-    if (version != BOUNCE_PERSISTENCE_VERSION2)
-        return 0; /* Forward rejection. */
-    if (!container_find_record(
-            bytes,
-            size,
-            BOUNCE_PERSISTENCE_RECORD_VOLUME,
-            &payload,
-            &payload_size))
-        return 0;
-    if (payload_size != 4u)
-        return 0;
-    if (get_u32(payload) > (uint32_t)INT32_MAX)
-        return 0;
-    *out_volume = (int32_t)get_u32(payload);
-    /* Clamp to valid range. */
-    if ((uint32_t)*out_volume > BOUNCE_AUDIO_VOLUME_MAX)
-        *out_volume = (int32_t)BOUNCE_AUDIO_VOLUME_MAX;
+    /*
+     * The public loader deliberately hides presence: absent, unreadable and
+     * default all answer 100. volume_payload() applies the same default before
+     * it attempts a read, so every failure path here still returns 0 with the
+     * documented default. Writers use volume_payload() directly because they
+     * need the presence bit this contract intentionally drops.
+     */
+    (void)volume_payload(out_volume);
     return 0;
 }
 
@@ -1300,6 +1318,7 @@ int bounce_persistence_save_language(int32_t index)
     int32_t theme = 0;
     int32_t t9 = 0;
     int32_t volume = 0;
+    bool have_volume;
     bool ok;
 
     if (index < 0)
@@ -1314,11 +1333,11 @@ int bounce_persistence_save_language(int32_t index)
         theme = 0;
     if (bounce_persistence_load_t9_enabled(&t9) != 0)
         t9 = 0;
-    if (bounce_persistence_load_volume(&volume) != 0)
-        volume = BOUNCE_AUDIO_VOLUME_DEFAULT;
+    /* H2 -- preserve mute as a stored value, absence as absence. */
+    have_volume = volume_payload(&volume);
     ok = write_container(
-        &records12, &record3, have_record3, theme, true, t9, true, volume, true,
-        index, true) == 0;
+        &records12, &record3, have_record3, theme, true, t9, true,
+        volume, have_volume, index, true) == 0;
     return ok ? 0 : -1;
 }
 
@@ -1330,6 +1349,7 @@ int bounce_persistence_save_theme_index(int32_t index)
     bool have_record3 = false;
     int32_t t9 = 0;
     int32_t volume = 0;
+    bool have_volume;
     bool ok;
 
     /*
@@ -1354,8 +1374,8 @@ int bounce_persistence_save_theme_index(int32_t index)
      */
     if (bounce_persistence_load_t9_enabled(&t9) != 0)
         t9 = 0;
-    if (bounce_persistence_load_volume(&volume) != 0)
-        volume = BOUNCE_AUDIO_VOLUME_DEFAULT;
+    /* H2 -- preserve mute as a stored value, absence as absence. */
+    have_volume = volume_payload(&volume);
     /* G4 -- also read and preserve the language setting (record 7). */
     int32_t language = 0;
     bool have_language = false;
@@ -1364,8 +1384,8 @@ int bounce_persistence_save_theme_index(int32_t index)
         have_language = false;
     }
     ok = write_container(
-        &records12, &record3, have_record3, index, true, t9, true, volume, true,
-        language, have_language) == 0;
+        &records12, &record3, have_record3, index, true, t9, true,
+        volume, have_volume, language, have_language) == 0;
     return ok ? 0 : -1;
 }
 
@@ -1405,11 +1425,9 @@ int bounce_persistence_save_record3(const BouncePersistenceRecord3 *in)
     have_t9 = bounce_persistence_load_t9_enabled(&t9) == 0 && t9 != 0;
     if (!have_t9)
         t9 = 0;
-    /* BL-004 -- also read and preserve the volume setting. */
+    /* H2 -- presence-aware: a stored 0 is mute, not an absent record. */
     int32_t volume = 0;
-    bool have_volume = bounce_persistence_load_volume(&volume) == 0 && volume != 0;
-    if (!have_volume)
-        volume = 0;
+    bool have_volume = volume_payload(&volume);
     /* G4 -- also read and preserve the language setting (record 7). */
     int32_t language = 0;
     bool have_language = false;
@@ -1467,10 +1485,8 @@ int bounce_persistence_delete_record3(void)
     have_t9 = bounce_persistence_load_t9_enabled(&t9) == 0 && t9 != 0;
     if (!have_t9)
         t9 = 0;
-    /* BL-004 -- also read and preserve the volume setting. */
-    have_volume = bounce_persistence_load_volume(&volume) == 0 && volume != 0;
-    if (!have_volume)
-        volume = 0;
+    /* H2 -- presence-aware: a stored 0 is mute, not an absent record. */
+    have_volume = volume_payload(&volume);
     /* G4 -- also read and preserve the language setting (record 7). */
     int32_t language = 0;
     bool have_language = false;
@@ -1528,11 +1544,9 @@ int bounce_persistence_save_records_12_preserving_record3(
     have_t9 = bounce_persistence_load_t9_enabled(&t9) == 0 && t9 != 0;
     if (!have_t9)
         t9 = 0;
-    /* BL-004 -- record 6 (volume) rides along too. */
+    /* H2 -- record 6 (volume) rides along, mute included. */
     int32_t volume = 0;
-    bool have_volume = bounce_persistence_load_volume(&volume) == 0 && volume != 0;
-    if (!have_volume)
-        volume = 0;
+    bool have_volume = volume_payload(&volume);
     /* G4 -- record 7 (language) rides along too. */
     int32_t language = 0;
     bool have_language = false;

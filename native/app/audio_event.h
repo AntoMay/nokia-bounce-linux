@@ -91,13 +91,11 @@ typedef enum BounceAudioEvent {
 } BounceAudioEvent;
 
 /*
- * The consumer boundary. A future audio adapter installs one of these; until
- * then none is installed and `bounce_audio_emit()` is a no-op.
+ * The consumer boundary. The production audio player installs one of these at
+ * startup; with no consumer installed, `bounce_audio_event_emit()` is a no-op.
  *
  * `context` is opaque and is returned unchanged, matching the caller-pointer
  * convention used by `bounce_debug_tile()` and the other observation sinks.
- *
- * No such consumer is implemented in this checkpoint.
  */
 typedef void (*BounceAudioEventSink)(void *context, BounceAudioEvent event);
 
@@ -106,13 +104,22 @@ typedef void (*BounceAudioEventSink)(void *context, BounceAudioEvent event);
  * previously installed consumer, after which emission is a silent no-op.
  * Returns 0 on success.
  *
- * This is the whole of the "wiring" that exists so far: it lets a later
- * checkpoint attach an adapter without changing any gameplay call site.
+ * The audio player and the self-test harness are the two owners of this seam.
  */
 int bounce_audio_event_set_sink(BounceAudioEventSink sink, void *context);
 
 /* True when a consumer is installed. Safe to call at any time. */
 bool bounce_audio_event_has_sink(void);
+
+/*
+ * H3 -- ownership probes. A detach must not clear a sink another owner has
+ * installed since, and a temporary harness sink must be able to put the prior
+ * owner back. Both answers describe the exact (sink, context) pair, not just
+ * "some consumer is installed". Passing NULL for an out-parameter is fine.
+ */
+bool bounce_audio_event_sink_is(BounceAudioEventSink sink, void *context);
+void bounce_audio_event_get_sink(BounceAudioEventSink *out_sink,
+                                 void **out_context);
 
 /*
  * Emit one gameplay sound identity, synchronously, in program order.

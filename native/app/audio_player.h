@@ -225,6 +225,10 @@ int bounce_audio_player_stats(BounceAudioPlayer *player,
  * user-facing control. The value takes effect on the next rendered sound,
  * so a change applies to audio that is already queued or playing.
  *
+ * H1 -- safe to call while the audio worker is rendering: the value is held
+ * in an atomic and read with a relaxed load at the gain point. No queue lock
+ * is taken, so a slow device never blocks the caller.
+ *
  * Returns 0 on success, -1 for a NULL player.
  */
 int bounce_audio_player_set_volume(BounceAudioPlayer *player,

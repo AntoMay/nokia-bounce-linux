@@ -53,6 +53,24 @@ bool bounce_audio_event_has_sink(void)
     return audio_event_sink != NULL;
 }
 
+bool bounce_audio_event_sink_is(BounceAudioEventSink sink, void *context)
+{
+    return audio_event_sink != NULL
+        && audio_event_sink == sink
+        && audio_event_context == context;
+}
+
+void bounce_audio_event_get_sink(BounceAudioEventSink *out_sink,
+                                 void **out_context)
+{
+    if (out_sink != NULL) {
+        *out_sink = audio_event_sink;
+    }
+    if (out_context != NULL) {
+        *out_context = audio_event_context;
+    }
+}
+
 int bounce_audio_event_emit(BounceAudioEvent event)
 {
     BounceAudioEventSink sink;

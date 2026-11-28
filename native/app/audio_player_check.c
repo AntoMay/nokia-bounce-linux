@@ -435,6 +435,40 @@ static void test_sink_lifecycle(const char *resource_root)
                "the detached sink queued nothing");
     }
 
+    /*
+     * H3 -- ONE GLOBAL SINK, TWO OWNERS. A second attach replaces the first
+     * owner's consumer; the first owner's later detach must not clear the
+     * second one's sink and silence gameplay. Ownership is the exact
+     * (sink, context) pair, not a boolean "somebody is installed".
+     */
+    {
+        BounceAudioPlayer *other = make_player(resource_root,
+                                               BOUNCE_AUDIO_PLAYER_BACKEND_NULL,
+                                               BOUNCE_AUDIO_PLAYER_SHUTDOWN_DISCARD,
+                                               0u);
+        BounceAudioPlayerStats other_stats;
+
+        if (other == NULL) {
+            expect(0, "a second player could be created for sink ownership");
+        } else {
+            expect(bounce_audio_player_attach_sink(player) == 1
+                   && bounce_audio_player_attach_sink(other) == 1,
+                   "both players can install their sink in turn");
+            expect(bounce_audio_player_detach_sink(player) == 1
+                   && bounce_audio_event_has_sink(),
+                   "the displaced owner cannot detach the current sink");
+            (void)bounce_audio_event_emit(BOUNCE_AUDIO_EVENT_UP);
+            (void)wait_for_played(other, 1ull, 4000u);
+            expect(bounce_audio_player_stats(other, &other_stats)
+                   && other_stats.events_enqueued >= 1ull,
+                   "gameplay events still reach the current sink owner");
+            expect(bounce_audio_player_detach_sink(other) == 1
+                   && !bounce_audio_event_has_sink(),
+                   "the current owner detaches its own sink");
+            (void)bounce_audio_player_destroy(other);
+        }
+    }
+
     (void)bounce_audio_player_destroy(player);
 }
 
@@ -627,6 +661,64 @@ static void test_volume_gain(const char *resource_root)
     }
 }
 
+/*
+ * H1 -- SET_VOLUME IS A CROSS-THREAD WRITER.
+ *
+ * The gameplay thread changes this field while the audio worker reads it for
+ * gain on every render. A plain unsigned int made that a C11 data race even
+ * though a 32-bit load cannot tear on our targets. The writes below run while
+ * the worker is kept busy, so a ThreadSanitizer build of this harness sees the
+ * race if the field ever reverts to a non-atomic. The assertions themselves
+ * only check the stable contract (in-range values and a retained final value),
+ * because the scheduler decides exactly when the worker samples the gain.
+ */
+static void test_volume_concurrent_set(const char *resource_root)
+{
+    BounceAudioPlayer *player;
+    BounceAudioPlayerStats stats;
+    unsigned int i;
+    int ok = 1;
+
+    (void)printf("  concurrent set_volume while the worker renders\n");
+    player = make_player(resource_root,
+                         BOUNCE_AUDIO_PLAYER_BACKEND_NULL,
+                         BOUNCE_AUDIO_PLAYER_SHUTDOWN_DISCARD, 0u);
+    if (player == NULL) {
+        expect(0, "a concurrent-volume player could be created");
+        return;
+    }
+    if (bounce_audio_player_attach_sink(player) == 0) {
+        expect(0, "a concurrent-volume player accepts the sink");
+        (void)bounce_audio_player_destroy(player);
+        return;
+    }
+
+    (void)bounce_audio_event_emit(BOUNCE_AUDIO_EVENT_POP);
+    for (i = 0u; i < 20000u; ++i) {
+        const unsigned int value = (i * 7u) % (BOUNCE_AUDIO_VOLUME_MAX + 1u);
+
+        if (bounce_audio_player_set_volume(player, value) != 0
+            || bounce_audio_player_get_volume(player) != value) {
+            ok = 0;
+            break;
+        }
+        /* Keep the worker rendering while the writes happen. Overflow drops
+         * are fine here: this test observes the volume field, not the queue. */
+        if (i % 250u == 0u) {
+            (void)bounce_audio_event_emit(BOUNCE_AUDIO_EVENT_UP);
+        }
+    }
+    (void)wait_for_played(player, 1ull, 4000u);
+    expect(ok, "set/get stay in range throughout concurrent rendering");
+    expect(bounce_audio_player_stats(player, &stats)
+           && stats.events_played >= 1ull,
+           "the worker kept playing during concurrent volume writes");
+    expect(bounce_audio_player_set_volume(player, 33u) == 0
+           && bounce_audio_player_get_volume(player) == 33u,
+           "the final volume is retained after the concurrent writes");
+    (void)bounce_audio_player_destroy(player);
+}
+
 int main(int argc, char **argv)
 {
     const char *resource_root = (argc > 1) ? argv[1] : "";
@@ -649,6 +741,7 @@ int main(int argc, char **argv)
     test_failure_isolation(resource_root);
     test_sink_lifecycle(resource_root);
     test_volume_gain(resource_root);
+    test_volume_concurrent_set(resource_root);
 
     if (player_failures != 0) {
         (void)printf("\naudio integration self-test: FAIL (%d failure(s))\n",

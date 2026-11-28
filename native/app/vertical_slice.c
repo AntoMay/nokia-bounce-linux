@@ -82,6 +82,14 @@
 #define BOUNCE_AUDIO_DEVICE_FLAG "--audio-device="
 #define BOUNCE_AUDIO_DEVICE_FLAG_LENGTH 15u
 /*
+ * H4 -- the same explicit-configuration discipline for the BACKEND. The value
+ * is parsed, never inferred: "auto" keeps the pre-existing ALSA-with-no-fallback
+ * choice, "alsa" forces ALSA, and "null" asks for the silent test backend.
+ * No probing and no automatic substitution are added.
+ */
+#define BOUNCE_AUDIO_BACKEND_FLAG "--audio-backend="
+#define BOUNCE_AUDIO_BACKEND_FLAG_LENGTH 16u
+/*
  * STEP SAVE-DIR -- the same shape as the audio flag, for the same reason: the prefix
  * compare and the parse cannot drift apart. The flag sets BOUNCE_SAVE_DIR, which
  * persistence.c resolves ahead of $XDG_DATA_HOME.
@@ -22855,6 +22863,120 @@ static int verify_volume_zero_survives_restart(void)
     return bad == 0 ? 0 : -1;
 }
 
+/*
+ * H2 -- EVERY CONTAINER WRITER MUST CARRY A STORED MUTE.
+ *
+ * The first VOLUME-ZERO check proves save/load and the launch path. It does not
+ * prove what happens afterwards: six writers replace the whole container, and
+ * the old `load_volume() == 0 && volume != 0` presence test erased record 6
+ * when its legal value was 0. save_t9_enabled() did not read it at all. Each
+ * route below is therefore driven with mute already in the store and checked
+ * by an independent load, which fails on the old code for every route listed.
+ */
+static int h2_volume_still_zero(const char *route)
+{
+    int32_t stored = -1;
+
+    if (bounce_persistence_load_volume(&stored) != 0 || stored != 0) {
+        fprintf(stderr, "H2: %s dropped a stored mute (got %ld)\n",
+                route, (long)stored);
+        return -1;
+    }
+    return 0;
+}
+
+static int h2_rewrite_t9(void)
+{
+    return bounce_persistence_save_t9_enabled(1);
+}
+
+static int h2_rewrite_scalars(void)
+{
+    BouncePersistenceRecords records;
+
+    if (bounce_persistence_load(&records) != 0)
+        return -1;
+    return bounce_persistence_save_records_12_preserving_record3(&records);
+}
+
+static int h2_rewrite_theme(void)
+{
+    int32_t theme = 0;
+
+    (void)bounce_persistence_load_theme_index(&theme);
+    if (theme < 0)
+        theme = 0;
+    return bounce_persistence_save_theme_index(theme);
+}
+
+static int h2_rewrite_language(void)
+{
+    int32_t language = 0;
+    bool have_language = false;
+
+    (void)bounce_persistence_load_language(&language, &have_language);
+    if (language < 0)
+        language = 0;
+    return bounce_persistence_save_language(language);
+}
+
+static int h2_rewrite_snapshot(void)
+{
+    BouncePersistenceRecord3 snapshot;
+
+    memset(&snapshot, 0, sizeof snapshot);
+    return bounce_persistence_save_record3(&snapshot);
+}
+
+static int h2_delete_snapshot(void)
+{
+    return bounce_persistence_delete_record3();
+}
+
+static int verify_volume_zero_survives_container_rewrites(void)
+{
+    static const char *const names[] = {
+        "save_t9_enabled", "save_records_12", "save_theme_index",
+        "save_language", "save_record3", "delete_record3"
+    };
+    static int (*const routes[])(void) = {
+        h2_rewrite_t9, h2_rewrite_scalars, h2_rewrite_theme,
+        h2_rewrite_language, h2_rewrite_snapshot, h2_delete_snapshot
+    };
+    BouncePersistenceRecord3 original;
+    bool had_snapshot = false;
+    size_t i;
+    int bad = 0;
+
+    (void)printf("VOLUME-ZERO survives every container writer\n");
+    if (bounce_persistence_save_volume(0) != 0) {
+        fprintf(stderr, "H2: could not seed a stored mute\n");
+        return -1;
+    }
+    if (bounce_persistence_load_record3(&original, &had_snapshot) != 0)
+        return -1;
+
+    for (i = 0u; i < sizeof routes / sizeof routes[0]; ++i) {
+        if (routes[i]() != 0 || h2_volume_still_zero(names[i]) != 0)
+            ++bad;
+    }
+
+    /* Leave later verifiers with the state they had before this check. */
+    if (had_snapshot) {
+        if (bounce_persistence_save_record3(&original) != 0)
+            ++bad;
+    } else if (bounce_persistence_delete_record3() != 0) {
+        ++bad;
+    }
+    if (bounce_persistence_save_volume(BOUNCE_AUDIO_VOLUME_DEFAULT) != 0)
+        ++bad;
+
+    (void)printf("  container_rewrites=%zu failures=%d %s\n",
+                 sizeof routes / sizeof routes[0], bad,
+                 bad == 0 ? "PASS" : "FAIL");
+    return bad == 0 ? 0 : -1;
+}
+
 
 
 /*
@@ -31870,7 +31992,8 @@ static int verify_god_mode_cheat_activation(void)
     X11PresentationContext context;
     AppVerticalCollisionInfo info;
     GodAudioLog audio;
-    bool sink_was_installed;
+    BounceAudioEventSink prior_sink = NULL;
+    void *prior_context = NULL;
     size_t case_index;
     int bad = 0;
 
@@ -31903,7 +32026,14 @@ static int verify_god_mode_cheat_activation(void)
      * assertions would be vacuous -- bounce_audio_event_emit() would return 0
      * having delivered nothing, and "no crash" would look like "no sound".
      */
-    sink_was_installed = bounce_audio_event_has_sink();
+    /*
+     * M1 -- snapshot the whole (sink, context) pair, not merely whether some
+     * sink existed. The old `if (sink_was_installed)` cleanup left this stack
+     * sink installed when no prior owner existed, so later verifiers wrote
+     * into the frame of a function that had already returned. Restoring the
+     * pair handles both cases with one operation: NULL/NULL removes ours.
+     */
+    bounce_audio_event_get_sink(&prior_sink, &prior_context);
     (void)bounce_audio_event_set_sink(god_audio_log_sink, &audio);
 
     for (case_index = 0u;
@@ -32111,8 +32241,8 @@ static int verify_god_mode_cheat_activation(void)
                (nav_ok && alias_ok) ? "PASS" : "FAIL");
     }
 
-    if (sink_was_installed)
-        (void)bounce_audio_event_set_sink(NULL, NULL);
+    /* M1 -- always remove the stack context, or restore the prior owner. */
+    (void)bounce_audio_event_set_sink(prior_sink, prior_context);
     bounce_runtime_level_tiles_destroy(runtime);
     bounce_level_destroy(level);
 
@@ -34141,6 +34271,73 @@ static void sleep_frame(void)
     (void)nanosleep(&duration, NULL);
 }
 
+/*
+ * H4 -- parse the exact backend name. Strict comparison on purpose: a typo
+ * must fail at the command line rather than silently selecting AUTO and
+ * leaving the player unable to request a backend. The self-test calls this
+ * same function, so the tested values are the ones the live parser accepts.
+ */
+static int parse_audio_backend_value(const char *value,
+                                     BounceAudioPlayerBackend *out_backend)
+{
+    if (value == NULL || out_backend == NULL || value[0] == '\0') {
+        return -1;
+    }
+    if (strcmp(value, "auto") == 0) {
+        *out_backend = BOUNCE_AUDIO_PLAYER_BACKEND_AUTO;
+    } else if (strcmp(value, "alsa") == 0) {
+        *out_backend = BOUNCE_AUDIO_PLAYER_BACKEND_ALSA;
+    } else if (strcmp(value, "null") == 0) {
+        *out_backend = BOUNCE_AUDIO_PLAYER_BACKEND_NULL;
+    } else {
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * H4 -- the parser is shared by the CLI and this check. Asserting it here is
+ * what keeps a future change to one caller from quietly diverging from the
+ * other. The live path's use of the result is covered by the audio player's
+ * own Null/ALSA backend tests; this verifies the selection values only.
+ */
+static int verify_audio_backend_flag_value(void)
+{
+    static const char *const invalid[] = {
+        "", "ALSA", "auto1", "plughw:1,0"
+    };
+    BounceAudioPlayerBackend backend = BOUNCE_AUDIO_PLAYER_BACKEND_ALSA;
+    size_t i;
+    int bad = 0;
+
+    if (parse_audio_backend_value("auto", &backend) != 0
+        || backend != BOUNCE_AUDIO_PLAYER_BACKEND_AUTO) {
+        ++bad;
+    }
+    if (parse_audio_backend_value("alsa", &backend) != 0
+        || backend != BOUNCE_AUDIO_PLAYER_BACKEND_ALSA) {
+        ++bad;
+    }
+    if (parse_audio_backend_value("null", &backend) != 0
+        || backend != BOUNCE_AUDIO_PLAYER_BACKEND_NULL) {
+        ++bad;
+    }
+    for (i = 0u; i < sizeof invalid / sizeof invalid[0]; ++i) {
+        if (parse_audio_backend_value(invalid[i], &backend) == 0) {
+            ++bad;
+        }
+    }
+    if (parse_audio_backend_value("auto", NULL) == 0
+        || parse_audio_backend_value(NULL, &backend) == 0) {
+        ++bad;
+    }
+    (void)printf("AUDIO-BACKEND-FLAG auto/alsa/null accepted,"
+                 " strict_invalid=%zu %s\n",
+                 sizeof invalid / sizeof invalid[0],
+                 bad == 0 ? "PASS" : "FAIL");
+    return bad == 0 ? 0 : -1;
+}
+
 static void print_usage(const char *program)
 {
     fprintf(
@@ -34156,6 +34353,9 @@ static void print_usage(const char *program)
         "           default or plughw:1,0; omit for the backend's own default.\n"
         "           The named device is used or audio init fails -- there is\n"
         "           no probing and no fallback to another device.)\n"
+        "       %s [--audio-backend=auto|alsa|null]  (explicit backend choice;\n"
+        "           auto keeps ALSA with no fallback, null is the silent backend\n"
+        "           for headless runs. Nothing is probed or substituted.)\n"
         "       %s   (with NBB_DEBUG=0|1|2|3 for the terminal debug tracker)\n"
         "       %s --save-path   (print the store's resolved path; writes a probe\n"
         "                            record ONLY if no store is there yet, so an\n"
@@ -34169,6 +34369,7 @@ static void print_usage(const char *program)
         "                            the images in screenshots/ are made this way,\n"
         "                            and the store is redirected so it cannot\n"
         "                            touch the player's save)\n",
+        program != NULL ? program : "bounce_vertical_slice",
         program != NULL ? program : "bounce_vertical_slice",
         program != NULL ? program : "bounce_vertical_slice",
         program != NULL ? program : "bounce_vertical_slice",
@@ -38499,6 +38700,9 @@ int main(int argc, char **argv)
      * probing, and this variable is only ever set from an explicit flag.
      */
     const char *audio_device_name = NULL;
+    /* H4 -- no flag keeps the documented AUTO choice; the config default is
+     * assigned either way so the parser and the live path share one value. */
+    BounceAudioPlayerBackend audio_backend = BOUNCE_AUDIO_PLAYER_BACKEND_AUTO;
     const char *screenshots_dir = NULL;
     const char *save_dir = NULL;
     int save_path_mode = 0;
@@ -38620,6 +38824,23 @@ int main(int argc, char **argv)
                 screenshots_dir = argv[argument_index] + strlen("--screenshots=");
                 if (screenshots_dir[0] == '\0') {
                     fprintf(stderr, "--screenshots= requires a directory\n");
+                    print_usage(argv[0]);
+                    return EXIT_FAILURE;
+                }
+            } else if (strncmp(argv[argument_index], BOUNCE_AUDIO_BACKEND_FLAG,
+                               BOUNCE_AUDIO_BACKEND_FLAG_LENGTH) == 0) {
+                /*
+                 * H4 -- explicit backend selection, parsed once by the same
+                 * helper the self-test calls. A bad value is a usage error,
+                 * never a silent fallback to AUTO.
+                 */
+                const char *backend_value
+                    = argv[argument_index] + BOUNCE_AUDIO_BACKEND_FLAG_LENGTH;
+                if (parse_audio_backend_value(backend_value, &audio_backend)
+                        != 0) {
+                    fprintf(stderr,
+                            "%s requires auto, alsa or null\n",
+                            BOUNCE_AUDIO_BACKEND_FLAG);
                     print_usage(argv[0]);
                     return EXIT_FAILURE;
                 }
@@ -39094,10 +39315,18 @@ int main(int argc, char **argv)
             "audio volume runtime wiring verification failed\n");
         goto cleanup;
     }
+    if (verify_audio_backend_flag_value() != 0) {
+        fprintf(stderr, "H4 audio backend flag verification failed\n");
+        goto cleanup;
+    }
     if (verify_volume_zero_survives_restart() != 0) {
         fprintf(
             stderr,
             "volume zero persistence verification failed\n");
+        goto cleanup;
+    }
+    if (verify_volume_zero_survives_container_rewrites() != 0) {
+        fprintf(stderr, "H2 volume container-rewrite verification failed\n");
         goto cleanup;
     }
     if (verify_audio_peak_reset_determinism() != 0) {
@@ -39616,6 +39845,13 @@ int main(int argc, char **argv)
          * untouched, so "default" is NOT changed to anything else.
          */
         audio_config.device_name = audio_device_name;
+        /*
+         * H4 -- the parsed backend reaches the player unchanged. Device and
+         * backend are independent: `--audio-backend=null --audio-device=NAME`
+         * is accepted but the Null backend ignores the device, which is the
+         * backend's documented behavior, not a fallback.
+         */
+        audio_config.backend = audio_backend;
         audio_player = bounce_audio_player_create(&audio_config);
         if (audio_player != NULL) {
             /*

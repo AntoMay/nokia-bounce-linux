@@ -29,6 +29,7 @@
 #include "audio_player.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -52,6 +53,13 @@ struct BounceAudioPlayer {
     BounceSynthConfig synth;
     BounceAudioPlayerShutdown shutdown;
     unsigned int drain_timeout_ms;
+    /*
+     * H1 -- the UI thread writes volume while the audio worker reads it to
+     * apply gain. It is atomic so that cross-thread access is defined by C11;
+     * the queue mutex is deliberately not held across render/write and would
+     * not exclude this reader anyway.
+     */
+    _Atomic unsigned int volume;
     BounceAudioPlayerBackend requested;
 
     BounceAudioBackend backend;
@@ -82,14 +90,6 @@ struct BounceAudioPlayer {
 
     /* Counters, all guarded by `mutex`. */
     BounceAudioPlayerStats stats;
-
-    /*
-     * BL-004 -- the volume, 0..100 inclusive. Written by the gameplay thread
-     * through bounce_audio_player_set_volume(), read by the worker at render
-     * time. A single unsigned int write is atomic on every supported
-     * platform, so no lock is needed for the volume itself.
-     */
-    unsigned int volume;
 };
 
 /* Identity -> cached song index. Mirrors audio_synth's mapping exactly. */
@@ -343,21 +343,28 @@ static void *bounce_audio_player_worker(void *argument)
                  * The multiplication is done in double precision to avoid
                  * integer overflow, then clamped to int16_t range. The
                  * volume is read here, after dequeuing, so a change takes
-                 * effect on the next rendered sound.
+                 * effect on the next rendered sound. H1: the read is an
+                 * atomic load because the UI thread writes this field
+                 * concurrently; relaxed is enough for a single scalar
+                 * whose next render is the only observation point.
                  */
-                if (player->volume < BOUNCE_AUDIO_VOLUME_MAX) {
-                    const double gain
-                        = (double)player->volume
-                          / (double)BOUNCE_AUDIO_VOLUME_MAX;
-                    size_t i;
-                    for (i = 0u; i < frames; i++) {
-                        double scaled = (double)slot->pcm[i] * gain;
-                        if (scaled > 32767.0) {
-                            scaled = 32767.0;
-                        } else if (scaled < -32768.0) {
-                            scaled = -32768.0;
+                {
+                    const unsigned int volume = atomic_load_explicit(
+                        &player->volume, memory_order_relaxed);
+                    if (volume < BOUNCE_AUDIO_VOLUME_MAX) {
+                        const double gain
+                            = (double)volume
+                              / (double)BOUNCE_AUDIO_VOLUME_MAX;
+                        size_t i;
+                        for (i = 0u; i < frames; i++) {
+                            double scaled = (double)slot->pcm[i] * gain;
+                            if (scaled > 32767.0) {
+                                scaled = 32767.0;
+                            } else if (scaled < -32768.0) {
+                                scaled = -32768.0;
+                            }
+                            slot->pcm[i] = (int16_t)scaled;
                         }
-                        slot->pcm[i] = (int16_t)scaled;
                     }
                 }
                 written = (player->backend.write_pcm(&player->backend, slot->pcm,
@@ -521,7 +528,15 @@ int bounce_audio_player_detach_sink(BounceAudioPlayer *player)
     if (player == NULL || !player->sink_installed) {
         return 1;
     }
-    (void)bounce_audio_event_set_sink(NULL, NULL);
+    /*
+     * H3 -- the seam has one global consumer. If another owner installed its
+     * own (sink, context) pair after this player attached, clearing it here
+     * would silence gameplay for that owner. Drop only our own claim; anyone
+     * else's sink stays installed.
+     */
+    if (bounce_audio_event_sink_is(bounce_audio_player_sink, player)) {
+        (void)bounce_audio_event_set_sink(NULL, NULL);
+    }
     player->sink_installed = 0;
     return 1;
 }
@@ -562,7 +577,8 @@ int bounce_audio_player_set_volume(BounceAudioPlayer *player,
     if (volume > BOUNCE_AUDIO_VOLUME_MAX) {
         volume = BOUNCE_AUDIO_VOLUME_MAX;
     }
-    player->volume = volume;
+    /* H1 -- pairs with the worker's relaxed load; no queue lock is needed. */
+    atomic_store_explicit(&player->volume, volume, memory_order_relaxed);
     return 0;
 }
 
@@ -571,7 +587,7 @@ unsigned int bounce_audio_player_get_volume(const BounceAudioPlayer *player)
     if (player == NULL) {
         return BOUNCE_AUDIO_VOLUME_DEFAULT;
     }
-    return player->volume;
+    return atomic_load_explicit(&player->volume, memory_order_relaxed);
 }
 
 int bounce_audio_player_null_peak(const BounceAudioPlayer *player,

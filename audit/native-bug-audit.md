@@ -143,3 +143,26 @@ Fix: add `case BOUNCE_INPUT_SOURCE_KP_CONFIRM: return BOUNCE_UI_INPUT_SELECT;`.
 
 Regression gate after each change: `make -C native/app check` (rc=0, empty
 stderr) plus an ASan/UBSan run for anything touching memory or save data.
+
+## Resolution status (after this audit)
+
+- **C1, C2** — fixed in `5d44954` with the focus-loss/New Game and malformed
+  Record 3 regressions.
+- **H1** — `audio_player.c` now holds `volume` in a C11 `_Atomic unsigned int`;
+  the worker uses a relaxed load and the setter a relaxed store.
+  `check-audio-player` includes a concurrent-set stress case and passes under
+  ThreadSanitizer with no data race.
+- **H2** — a private presence-aware volume reader replaces the `volume != 0`
+  proxy in all six container writers, including the one that never read record
+  6 at all. The new VOLUME-ZERO check drives all six writers: each fails on the
+  old code and passes on the fixed code.
+- **H3 / M1** — `audio_event.c` exposes exact `(sink, context)` ownership probes;
+  a player detaches only its own sink, and the GodMode harness restores the
+  prior sink pair instead of leaving a dead stack context installed. ASan shows
+  no `stack-use-after-return` after this change.
+- **H4 (owner request, not in the original list)** — `--audio-backend=auto|alsa|null`
+  is parsed strictly and wired to `BounceAudioPlayerConfig.backend`. No probing
+  and no implicit Null fallback were added; usage and README document it.
+- Remaining from the original list: M2–M5 and LOW items. ASan still reports the
+  pre-existing 2,838-byte fixture leak (M3); no new sanitizer finding remains.
+  Audibility is still NOT PROVEN without an openable ALSA device.

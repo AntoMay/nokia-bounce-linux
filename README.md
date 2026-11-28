@@ -105,6 +105,23 @@ asset paths relative to it:
 ./native/app/bounce_vertical_slice
 ```
 
+### Audio backend
+
+The native player decodes the original `sounds/*.ott` events and writes PCM to
+the selected backend. The choice is explicit; nothing is probed or substituted:
+
+```
+./native/app/bounce_vertical_slice --audio-backend=auto    # ALSA; no fallback (default)
+./native/app/bounce_vertical_slice --audio-backend=alsa    # force ALSA
+./native/app/bounce_vertical_slice --audio-backend=null    # silent backend, no device
+./native/app/bounce_vertical_slice --audio-device=plughw:1,0
+```
+
+`auto` and `alsa` fail audio init cleanly when the requested ALSA device cannot
+be opened; the game keeps running without sound. `null` is selected only when
+asked for by name (tests and headless runs), never as an automatic fallback.
+The two flags are independent: a device name is ignored by the `null` backend.
+
 ## Where the save lives
 
 The store is one file, `records.bin`, resolved in this order:
