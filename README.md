@@ -102,8 +102,8 @@ make -C native/app run        # runs the game
 ```
 
 CI runs the same gate — strict build, `make check` with an empty-stderr
-contract, all `check-*` targets, and ASan/UBSan + TSan passes — from
-`.github/workflows/ci.yml`.
+contract, all `check-*` targets, ASan/UBSan + TSan passes, and a
+minimal-dependency build/test pass — from `.github/workflows/ci.yml`.
 
 The binary must be run from the repository root, because it resolves level and
 asset paths relative to it:

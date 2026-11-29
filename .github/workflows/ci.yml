@@ -131,3 +131,46 @@ jobs:
             cat /tmp/nbb-tsan.err
             exit 1
           fi
+
+  minimal-deps:
+    name: Build and test without optional audio libraries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install only required dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libx11-dev libpng-dev
+
+      - name: Hide optional ALSA/Pulse pkg-config entries
+        run: |
+          cat > /tmp/nbb-min-pkg-config <<'SH'
+          #!/bin/sh
+          case "$*" in
+            *x11*|*libpng*) exec /usr/bin/pkg-config "$@" ;;
+            *) exit 1 ;;
+          esac
+          SH
+          chmod +x /tmp/nbb-min-pkg-config
+
+      - name: Build with optional audio unavailable
+        run: |
+          rm -f native/app/bounce_vertical_slice
+          make -C native/app PKG_CONFIG=/tmp/nbb-min-pkg-config
+
+      - name: Check suite with optional audio unavailable
+        run: |
+          set +e
+          make -C native/app check PKG_CONFIG=/tmp/nbb-min-pkg-config \
+            > /tmp/nbb-min-check.log 2> /tmp/nbb-min-check.err
+          rc=$?
+          set -e
+          cat /tmp/nbb-min-check.log
+          if [ "$rc" -ne 0 ] || [ -s /tmp/nbb-min-check.err ]; then
+            echo "::error::minimal-dependency check failed (rc=$rc) or wrote to stderr"
+            cat /tmp/nbb-min-check.err
+            exit 1
+          fi
