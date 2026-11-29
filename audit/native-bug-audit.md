@@ -124,10 +124,17 @@ Fix: add `case BOUNCE_INPUT_SOURCE_KP_CONFIRM: return BOUNCE_UI_INPUT_SELECT;`.
 - **L6 — Auto-repeat filter can swallow a real double-tap** (SUSPECTED,
   `vertical_slice.c:28426-28443`): equal timestamps are treated as a repeat
   pair even with different serials. Require serial equality when available.
-- **L7 — `q`/EXIT inconsistent on Settings/About/forms** (`vertical_slice.c:
-  16131-16132`, `ui_shell.c:2441-2450,2301-2304,2346-2349`): those screens
-  return to MENU without setting `menu.pending_action`, so the quitter at
-  `:29702` never runs. Set pending EXIT or special-case `XK_q`.
+- **L7 — `q`/EXIT inconsistent on Settings/About/forms (RESOLVED)**: XK_q was
+  an `else if` after the generic UI block, whose state list includes Settings,
+  About and the form screens. Those screens consumed the EXIT input first and
+  only returned to MENU without setting `pending_action`, so the quitter never
+  ran and q did nothing there. The quit branch now runs before every
+  state-specific input branch, so `q` commits the settings and record 3 and
+  exits from any screen, while a non-quit key on those screens is unchanged.
+  `X11-DISPATCH` drives both native-extension screens through the real flow
+  entry points (`l7_settings_quit`, `l7_about_quit`) plus a non-quit negative
+  control (`l7_other_key`); a mutation that restores the old state-dependent
+  behaviour makes `--check` fail with both quit flags `no`.
 - **L8 — Suspected signed overflow from crafted resume coordinates** (SUSPECTED,
   `vertical_slice.c:9758-9760` → `player.c:926-971`): Java wraps, C signed
   overflow is UB. Clamp restored coordinates on load.

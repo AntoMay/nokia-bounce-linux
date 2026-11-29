@@ -29513,6 +29513,38 @@ static int x11_dispatch_event(
                 return 0;
 
             /*
+             * L7 -- THE QUIT SHORTCUT WINS ON EVERY SCREEN.
+             *
+             * XK_q has no Java counterpart: it is a native desktop affordance,
+             * like the Escape mapping below, and it is a forced exit from
+             * whatever screen is showing. It used to be an `else if` AFTER the
+             * generic UI block, whose screen list includes Settings, About and
+             * the form screens. On those screens the EXIT input was consumed by
+             * that block first -- it only returned to the menu, set no
+             * pending_action, and never reached the quitter -- so q silently
+             * failed exactly where a player is most likely to press it to leave
+             * the game. Handling it here, before every state-specific branch,
+             * makes the shortcut mean the same thing everywhere.
+             *
+             * TUGAS 2b -- the profile, keypad and volume are committed here too:
+             * a forced quit must not be the one route able to lose a setting.
+             *
+             * M3 -- Record 3 belongs here as well. app_capture_snapshot_for_exit()
+             * handles the focus-loss/MENU case without writing at focus loss.
+             */
+            if (key == XK_q || key == XK_Q) {
+                app_persist_theme(app);
+                /* NATIVE ADDITION -- the keypad setting rides the same route. */
+                app_persist_t9_setting(app);
+                /* G7 -- and so does the volume, which is record 6. */
+                app_persist_volume(app);
+                app_capture_snapshot_for_exit(app);
+                app_write_resume_snapshot(app);
+                context->running = 0;
+                return 0;
+            }
+
+            /*
              * STEP 12X-G-P4 -- the Level Complete CONTINUE command, the ONLY
              * input accepted in that state.
              *
@@ -30000,31 +30032,6 @@ static int x11_dispatch_event(
                     context->running = 0;
                 }
                 return 0;
-            } else if (key == XK_q || key == XK_Q) {
-                /*
-                 * TUGAS 2b -- and so is the QUIT SHORTCUT.
-                 *
-                 * XK_q has no Java counterpart -- it is a native desktop
-                 * affordance, like the Escape mapping documented below it -- and
-                 * it terminates without running any of the teardown the Exit menu
-                 * row gets. Without this the profile would survive only if its
-                 * change-time write had already succeeded, which would make a
-                 * forced quit the one route able to lose it.
-                 *
-                 * M3 -- Record 3 belongs here too. XK_q is a forced exit from
-                 * whatever screen is showing; leaving a mid-level run without
-                 * capturing and writing it is the same loss the window-close
-                 * edge was fixed for. app_capture_snapshot_for_exit() handles
-                 * the focus-loss/MENU case without writing at focus loss.
-                 */
-                app_persist_theme(app);
-                /* NATIVE ADDITION -- the keypad setting rides the same route. */
-                app_persist_t9_setting(app);
-                /* G7 -- and so does the volume, which is record 6. */
-                app_persist_volume(app);
-                app_capture_snapshot_for_exit(app);
-                app_write_resume_snapshot(app);
-                context->running = 0;
             } else if (key == XK_Escape) {
                 bool was_canonical_gameplay;
                 bool was_terminal_gameplay;
@@ -30739,6 +30746,9 @@ static int verify_x11_dispatch_event(void)
     bool d19_other_key_ok;
     bool theme_written_ok;
     bool theme_other_key_ok;
+    bool l7_settings_quit_ok;
+    bool l7_about_quit_ok;
+    bool l7_other_key_ok;
     bool profile_written_ok;
     bool close_stops_ok;
     bool spoof_ignored_ok;
@@ -30925,6 +30935,90 @@ static int verify_x11_dispatch_event(void)
     bounce_game_shutdown(&app);
 
     /*
+     * (iii-b) L7 -- the quit shortcut must mean the same thing on EVERY screen.
+     *
+     * Before the fix, XK_q was the `else if` after the generic UI block. On
+     * Settings and About that block consumed the EXIT input first: it returned
+     * to the menu, set no pending_action, and never reached the quitter, so q
+     * did nothing. Both native-extension screens are driven here through the
+     * real flow entry points; the primed profile makes the commit observable
+     * and running == 0 makes the exit observable.
+     */
+    {
+        const BounceAppState l7_states[2] = {
+            BOUNCE_APP_STATE_SETTINGS, BOUNCE_APP_STATE_ABOUT
+        };
+        bool l7_quit[2] = { true, true };
+        unsigned int i;
+
+        for (i = 0u; i < 2u; ++i) {
+            if (bounce_persistence_save_theme_index(3) != 0)
+                goto failure;
+            memset(&app, 0, sizeof app);
+            if (bounce_game_init(&app) != 0
+                || bounce_game_enter_menu(&app) != 0)
+                goto failure;
+            if ((l7_states[i] == BOUNCE_APP_STATE_SETTINGS
+                    ? bounce_app_flow_enter_settings(&app.flow)
+                    : bounce_app_flow_enter_about(&app.flow)) != 0
+                || bounce_app_flow_restore_persisted_theme(&app.flow, 7) != 0) {
+                bounce_game_shutdown(&app);
+                goto failure;
+            }
+            dispatch_fixture_context(&context);
+            memset(&event, 0, sizeof event);
+            event.type = KeyPress;
+            event.xkey.keycode = 24u;
+            event.xkey.serial = 1u;
+            event.xkey.time = 100u;
+            if (x11_dispatch_event(&context, &app, &event, XK_q) != 0) {
+                bounce_game_shutdown(&app);
+                goto failure;
+            }
+            stored = -1;
+            if (bounce_persistence_load_theme_index(&stored) != 0
+                || stored != 7 || context.running != 0) {
+                fprintf(stderr,
+                        "dispatch: q did not quit from state %u"
+                        " store=%ld running=%d\n",
+                        i, (long)stored, context.running);
+                ++bad;
+                l7_quit[i] = false;
+            }
+            bounce_game_shutdown(&app);
+        }
+        l7_settings_quit_ok = l7_quit[0];
+        l7_about_quit_ok = l7_quit[1];
+
+        /* NC: a different key on Settings must still leave the game running. */
+        if (bounce_persistence_save_theme_index(3) != 0)
+            goto failure;
+        memset(&app, 0, sizeof app);
+        if (bounce_game_init(&app) != 0
+            || bounce_game_enter_menu(&app) != 0
+            || bounce_app_flow_enter_settings(&app.flow) != 0
+            || bounce_app_flow_restore_persisted_theme(&app.flow, 7) != 0)
+            goto failure;
+        dispatch_fixture_context(&context);
+        fill_key_event(&event, KeyPress, 38u, 1u, 100u);
+        if (x11_dispatch_event(&context, &app, &event, XK_c) != 0) {
+            bounce_game_shutdown(&app);
+            goto failure;
+        }
+        stored = -1;
+        if (bounce_persistence_load_theme_index(&stored) != 0 || stored != 3
+            || context.running == 0) {
+            fprintf(stderr,
+                    "dispatch: a non-quit key quit from Settings"
+                    " store=%ld running=%d\n",
+                    (long)stored, context.running);
+            ++bad;
+        }
+        l7_other_key_ok = (stored == 3 && context.running != 0);
+        bounce_game_shutdown(&app);
+    }
+
+    /*
      * (iv) THE WINDOW-CLOSE EDGE MUST COMMIT.
      *
      * The Close button is the desktop counterpart of Bounce.destroyApp
@@ -31032,8 +31126,9 @@ static int verify_x11_dispatch_event(void)
     printf("X11-DISPATCH d21_armed=%s d21_no_af=%s d21_wrong_state=%s"
            " d19_cleared=%s d19_other_key=%s"
            " theme_written=%s theme_other_key=%s"
+           " l7_settings_quit=%s l7_about_quit=%s l7_other_key=%s"
            " close_written=%s close_stops=%s spoof_ignored=%s"
-           " expected=yes yes yes yes yes yes yes yes yes yes %s\n",
+           " expected=yes yes yes yes yes yes yes yes yes yes yes yes yes %s\n",
            d21_armed_ok ? "yes" : "no",
            d21_no_af_ok ? "yes" : "no",
            d21_wrong_state_ok ? "yes" : "no",
@@ -31041,6 +31136,9 @@ static int verify_x11_dispatch_event(void)
            d19_other_key_ok ? "yes" : "no",
            theme_written_ok ? "yes" : "no",
            theme_other_key_ok ? "yes" : "no",
+           l7_settings_quit_ok ? "yes" : "no",
+           l7_about_quit_ok ? "yes" : "no",
+           l7_other_key_ok ? "yes" : "no",
            profile_written_ok ? "yes" : "no",
            close_stops_ok ? "yes" : "no",
            spoof_ignored_ok ? "yes" : "no",
