@@ -511,6 +511,46 @@ uint32_t bounce_persistence_record3_payload_size(uint32_t tile_delta_count,
 const char *bounce_persistence_path(void);
 
 /*
+ * CONCURRENCY CONTRACT (RC-17)
+ *
+ * One live game session owns one save root. A session acquires the instance
+ * lock after the self-test and before it opens the player's store; a second
+ * game process aimed at the SAME root is refused with -2 instead of silently
+ * sharing (and eventually overwriting) the first session's progress. Different
+ * roots are completely independent. The lock is an advisory flock(2) on
+ * <root>/bounce/records.bin.lock; it adds no file to the save format and the
+ * kernel releases it when the owning process exits, even on SIGKILL. Call
+ * bounce_persistence_instance_unlock() on a normal shutdown.
+ *
+ * Independently of the session lock, EVERY public writer in this module takes
+ * a short flock(2) around its whole read-modify-write transaction. That
+ * serialises library-level callers that bypass the game (verifiers, probes):
+ * their writes cannot interleave, cannot collide on a temporary filename and
+ * cannot leave a torn record. It does NOT merge two live game sessions -- those
+ * are rejected by the instance lock above, which is the only contract the game
+ * offers. Readers use atomic rename and see either the complete old store or
+ * the complete new one.
+ *
+ * Returns 0 on success, -2 when another process holds the instance lock, and
+ * -1 for any other path or permission error.
+ */
+int bounce_persistence_instance_lock(void);
+void bounce_persistence_instance_unlock(void);
+
+/*
+ * TEST ONLY -- verifier isolation, not a gameplay or CLI setting.
+ *
+ * push() installs a private persistence root that outranks BOUNCE_SAVE_DIR,
+ * XDG_DATA_HOME and the HOME fallback, and invalidates the cached path above.
+ * pop() restores the previous root and invalidates the cache again. Calls nest;
+ * a non-zero return means the root was invalid or the fixed stack was full.
+ * Game code never calls these; the caller's --save=DIR is unchanged afterwards.
+ */
+int bounce_persistence_test_root_push(const char *root);
+int bounce_persistence_test_root_pop(void);
+const char *bounce_persistence_test_root(void);
+
+/*
  * Format check without touching the filesystem: returns 1 when the buffer has
  * the expected magic, version and length. Used by the self-test and by the
  * loader itself.

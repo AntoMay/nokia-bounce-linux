@@ -47,6 +47,15 @@ jobs:
             exit 1
           fi
 
+      - name: Scroll regression assertions
+        run: |
+          for marker in INSTRUCTIONS-SCROLL AUDIO-SCROLL; do
+            if ! grep -Eq "^${marker} .* PASS$" /tmp/nbb-check.log; then
+              echo "::error::${marker} did not report PASS in make check"
+              exit 1
+            fi
+          done
+
       - name: Auxiliary check targets
         run: |
           for t in \
@@ -61,7 +70,8 @@ jobs:
             check-audio-lifecycle \
             check-audio-runtime \
             check-audio-device-config \
-            check-audio-device-recommend
+            check-audio-device-recommend \
+            check-audio-device-enum
           do
             echo "== $t =="
             if make -C native/app "$t" \
@@ -174,3 +184,51 @@ jobs:
             cat /tmp/nbb-min-check.err
             exit 1
           fi
+
+  appimage:
+    name: AppImage build and packaged check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install native and AppImage build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libx11-dev libpng-dev \
+            libasound2-dev libpulse-dev imagemagick file
+          # ImageMagick 6 exposes `convert`; the build script requires `magick`.
+          if ! command -v magick >/dev/null 2>&1; then
+            sudo ln -s "$(command -v convert)" /usr/local/bin/magick
+          fi
+
+      - name: Strict build
+        run: make -C native/app
+
+      - name: Build AppImage
+        env:
+          APPIMAGE_WORK: ${{ runner.temp }}/nbb-appimage
+        run: ./native/app/tools/build_appimage.sh
+
+      - name: Packaged check suite
+        run: |
+          set +e
+          ./dist/Bounce-x86_64.AppImage --appimage-extract-and-run --check \
+            > /tmp/nbb-appimage-check.log 2> /tmp/nbb-appimage-check.err
+          rc=$?
+          set -e
+          cat /tmp/nbb-appimage-check.log
+          if [ "$rc" -ne 0 ] || [ -s /tmp/nbb-appimage-check.err ]; then
+            echo "::error::packaged check failed (rc=$rc) or wrote to stderr"
+            cat /tmp/nbb-appimage-check.err
+            exit 1
+          fi
+
+      - name: Upload AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: Bounce-x86_64.AppImage
+          path: dist/Bounce-x86_64.AppImage
+          if-no-files-found: error
+          retention-days: 7

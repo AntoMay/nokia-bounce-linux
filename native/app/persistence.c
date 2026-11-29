@@ -14,24 +14,31 @@
  * same directory a clean "not loaded" rather than a garbage value, which is the
  * behaviour Java gets for free from a typed container.
  *
- * WHY THE WRITE IS NOT ATOMIC BY TEMP-FILE-AND-RENAME
- *   The original has exactly the same exposure: WriteToStore() writes record 1
- *   and record 2 as two independent setRecord() calls (BounceGame.java:420,
- *   :425), so a crash between them leaves the store holding a new MaxLevels and
- *   an old HighScore. A single whole-file write is strictly better than that and
- *   is no less faithful to the observable contract.
+ * WHY THE WRITE USES A SAME-DIRECTORY TEMP FILE AND rename()
+ *   The original writes record 1 and record 2 in two calls (BounceGame.java:420,
+ *   :425), so a crash between them can leave a new MaxLevels beside an old
+ *   HighScore. The native container is one file, so it can do better without
+ *   changing the format: write `<root>/bounce/records.bin.tmp`, flush, close and
+ *   rename it over the store. A failed write removes the temporary file; the
+ *   previous store stays intact. This is a reliability improvement, not a new
+ *   on-disk format.
  */
 
 #include "persistence.h"
 #include "app_flow.h"
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #define BOUNCE_PERSISTENCE_MAGIC "BNCPRST1"
 #define BOUNCE_PERSISTENCE_MAGIC_SIZE 8u
@@ -427,7 +434,66 @@ static int record3_decode(const unsigned char *payload, uint32_t size,
  * never found after a move. The override exists for the cases the standard does not
  * cover -- a portable checkout, a throwaway instance for testing a build, a shared
  * install -- not to replace the rule.
+ */
+
+/*
+ * TEST-ONLY ROOT STACK. Verifiers push a private root before they touch the
+ * store and pop it afterwards. It wins over BOUNCE_SAVE_DIR, XDG_DATA_HOME and
+ * HOME, including when the caller passed --save=DIR, and every push/pop
+ * invalidates the cached diagnostic path so no stale location survives a scope.
  *
+ * The stack supports nesting because main() publishes one root for the whole
+ * suite and individual verifiers push their own on top of it. The depth is a
+ * fixed bound rather than a malloc: a verifier that overflows it fails loudly
+ * instead of silently writing somewhere it did not intend.
+ */
+#define BOUNCE_PERSISTENCE_TEST_ROOT_DEPTH 8u
+static char test_roots[BOUNCE_PERSISTENCE_TEST_ROOT_DEPTH]
+                      [BOUNCE_PERSISTENCE_PATH_MAX];
+static unsigned int test_root_depth;
+
+static char cached_path[BOUNCE_PERSISTENCE_PATH_MAX];
+static int cached_resolved;
+static int cached_failed;
+
+static void invalidate_path_cache(void)
+{
+    cached_resolved = 0;
+    cached_failed = 0;
+    cached_path[0] = '\0';
+}
+
+int bounce_persistence_test_root_push(const char *root)
+{
+    if (root == NULL || root[0] == '\0'
+        || test_root_depth >= BOUNCE_PERSISTENCE_TEST_ROOT_DEPTH
+        || strlen(root) >= sizeof test_roots[0])
+        return -1;
+    (void)snprintf(test_roots[test_root_depth],
+                   sizeof test_roots[0], "%s", root);
+    ++test_root_depth;
+    invalidate_path_cache();
+    return 0;
+}
+
+int bounce_persistence_test_root_pop(void)
+{
+    if (test_root_depth == 0u)
+        return -1;
+    --test_root_depth;
+    test_roots[test_root_depth][0] = '\0';
+    invalidate_path_cache();
+    return 0;
+}
+
+const char *bounce_persistence_test_root(void)
+{
+    if (test_root_depth == 0u)
+        return NULL;
+    return test_roots[test_root_depth - 1u];
+}
+
+/*
  * Returns 0 and fills out, or -1 when no variable is usable. out must have room for
  * BOUNCE_PERSISTENCE_PATH_MAX bytes.
  */
@@ -439,9 +505,12 @@ static int resolve_path(char *out, size_t out_size)
     if (out == NULL || out_size == 0u)
         return -1;
 
-    root = getenv("BOUNCE_SAVE_DIR");
-    if (root == NULL || root[0] == '\0')
-        root = getenv("XDG_DATA_HOME");
+    root = bounce_persistence_test_root();
+    if (root == NULL) {
+        root = getenv("BOUNCE_SAVE_DIR");
+        if (root == NULL || root[0] == '\0')
+            root = getenv("XDG_DATA_HOME");
+    }
     if (root != NULL && root[0] != '\0')
         written = (size_t)snprintf(
             out, out_size, "%s/%s/%s", root, BOUNCE_PERSISTENCE_DIR,
@@ -467,17 +536,13 @@ static int resolve_path(char *out, size_t out_size)
 
 const char *bounce_persistence_path(void)
 {
-    static char cached[BOUNCE_PERSISTENCE_PATH_MAX];
-    static int resolved;
-    static int failed;
-
-    if (!resolved) {
-        resolved = 1;
-        failed = (resolve_path(cached, sizeof cached) != 0);
+    if (!cached_resolved) {
+        cached_resolved = 1;
+        cached_failed = (resolve_path(cached_path, sizeof cached_path) != 0);
     }
-    if (failed)
+    if (cached_failed)
         return NULL;
-    return cached;
+    return cached_path;
 }
 
 int bounce_persistence_is_well_formed(const unsigned char *bytes, uint32_t size)
@@ -761,6 +826,233 @@ static int ensure_directory(const char *path)
 }
 
 /*
+ * RC-17 -- inter-process locking.
+ *
+ * Atomic rename protects a READER from a torn container; it does nothing about
+ * two writers that each read the old container, modify different records and
+ * rename their own complete file over it. The last rename wins and the first
+ * writer's update is gone. Every public writer therefore holds an exclusive
+ * flock(2) on <root>/bounce/records.bin.lock across its WHOLE read-modify-write
+ * transaction, not merely across the rename. The lock file is not part of the
+ * save format and carries no PID: the kernel drops the lock when the process
+ * dies, including SIGKILL, so there is no stale lock to clean up.
+ *
+ * A live game additionally holds that same lock for its whole session, so a
+ * second game instance aimed at the same root is refused with -2. The static
+ * depth makes the short writer locks re-entrant under a held session lock and
+ * under public writers that call other public writers.
+ */
+static int store_lock_fd = -1;
+static unsigned int store_lock_depth = 0u;
+static bool store_lock_instance = false;
+
+static int store_lock_path(char *out, size_t out_size)
+{
+    const char *path = bounce_persistence_path();
+
+    if (path == NULL || out == NULL || out_size == 0u)
+        return -1;
+    if (snprintf(out, out_size, "%s.lock", path) >= (int)out_size)
+        return -1;
+    return 0;
+}
+
+static int store_lock_open(const char *path, bool nonblock)
+{
+    int operation = nonblock ? (LOCK_EX | LOCK_NB) : LOCK_EX;
+    int fd = open(path, O_RDWR | O_CREAT, 0666);
+
+    if (fd < 0)
+        return -1;
+    while (flock(fd, operation) != 0) {
+        if (errno == EINTR)
+            continue;
+        if (nonblock && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+            (void)close(fd);
+            return -2;
+        }
+        (void)close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int transaction_lock(void)
+{
+    char path[BOUNCE_PERSISTENCE_PATH_MAX];
+    int fd;
+
+    if (store_lock_depth > 0u) {
+        ++store_lock_depth;
+        return 0;
+    }
+    if (store_lock_path(path, sizeof path) != 0
+        || ensure_directory(path) != 0)
+        return -1;
+    fd = store_lock_open(path, false);
+    if (fd < 0)
+        return -1;
+    store_lock_fd = fd;
+    store_lock_depth = 1u;
+    store_lock_instance = false;
+    return 0;
+}
+
+static void transaction_unlock(void)
+{
+    if (store_lock_depth == 0u)
+        return;
+    --store_lock_depth;
+    if (store_lock_depth == 0u && !store_lock_instance) {
+        (void)close(store_lock_fd);
+        store_lock_fd = -1;
+    }
+}
+
+int bounce_persistence_instance_lock(void)
+{
+    char path[BOUNCE_PERSISTENCE_PATH_MAX];
+    int fd;
+
+    if (store_lock_depth > 0u)
+        return -2; /* this process already owns the store */
+    if (store_lock_path(path, sizeof path) != 0
+        || ensure_directory(path) != 0)
+        return -1;
+    fd = store_lock_open(path, true);
+    if (fd < 0)
+        return fd; /* -2 busy, -1 error */
+    store_lock_fd = fd;
+    store_lock_depth = 1u;
+    store_lock_instance = true;
+    return 0;
+}
+
+void bounce_persistence_instance_unlock(void)
+{
+    if (store_lock_depth == 0u)
+        return;
+    store_lock_depth = 0u;
+    store_lock_instance = false;
+    if (store_lock_fd >= 0)
+        (void)close(store_lock_fd);
+    store_lock_fd = -1;
+}
+
+/*
+ * Write bytes to a same-directory UNIQUE temporary file and rename it over the
+ * store. rename() is atomic on POSIX, so an interrupted or failed write cannot
+ * leave a half-written records.bin where a player's next launch would read it.
+ *
+ * The name used to be the fixed "<path>.tmp". Two writers could open the same
+ * name at once, truncate each other's staging file and one would then rename a
+ * file the other was still writing. mkstemp() gives every transaction its own
+ * name and an O_EXCL descriptor; with the flock held across the transaction it
+ * also means two different processes can never collide on a temp name. It
+ * creates the file 0600, which is the right permission for a save. On any
+ * failure the previous file is untouched and the temporary file is removed.
+ *
+ * UNIQUE NAMES MEAN A CRASH CAN LEAVE A STALE TEMPFILE BEHIND. The old fixed
+ * name was reused (and therefore removed) by the next write; with mkstemp it
+ * is not. Under the transaction lock, sweep "<basename>.tmp.XXXXXX" files in
+ * the store directory before staging a new one. This is safe because the lock
+ * means no other live writer has a temp in flight, and unlink() never follows
+ * a symlink. It restores the pre-existing "next write cleans up" behaviour
+ * without weakening the unique-name guarantee.
+ */
+static void remove_stale_temporaries(const char *path)
+{
+    const char *slash = strrchr(path, '/');
+    const char *base;
+    char dir[BOUNCE_PERSISTENCE_PATH_MAX];
+    char prefix[BOUNCE_PERSISTENCE_PATH_MAX];
+    char candidate[BOUNCE_PERSISTENCE_PATH_MAX];
+    size_t base_len;
+    size_t prefix_len;
+    DIR *stream;
+    struct dirent *entry;
+
+    if (slash == NULL) {
+        dir[0] = '.';
+        dir[1] = '\0';
+        base = path;
+    } else if (slash == path) {
+        dir[0] = '/';
+        dir[1] = '\0';
+        base = slash + 1;
+    } else {
+        if ((size_t)(slash - path) >= sizeof dir)
+            return;
+        memcpy(dir, path, (size_t)(slash - path));
+        dir[slash - path] = '\0';
+        base = slash + 1;
+    }
+    base_len = strlen(base);
+    if (base_len + 6u >= sizeof prefix)
+        return;
+    memcpy(prefix, base, base_len);
+    memcpy(prefix + base_len, ".tmp.", 5u);
+    prefix[base_len + 5u] = '\0';
+    prefix_len = base_len + 5u;
+
+    stream = opendir(dir);
+    if (stream == NULL)
+        return;
+    while ((entry = readdir(stream)) != NULL) {
+        const char *name = entry->d_name;
+
+        if (strncmp(name, prefix, prefix_len) != 0
+            || strlen(name) != prefix_len + 6u)
+            continue;
+        if (snprintf(candidate, sizeof candidate, "%s/%s", dir, name)
+            >= (int)sizeof candidate)
+            continue;
+        (void)unlink(candidate);
+    }
+    (void)closedir(stream);
+}
+
+static int write_file_atomic(const char *path, const unsigned char *bytes,
+                             size_t size)
+{
+    char temporary[BOUNCE_PERSISTENCE_PATH_MAX];
+    FILE *file;
+    size_t written;
+    int descriptor;
+    int closed = 0;
+    int result = -1;
+
+    if (path == NULL || bytes == NULL
+        || snprintf(temporary, sizeof temporary, "%s.tmp.XXXXXX", path)
+            >= (int)sizeof temporary)
+        return -1;
+
+    remove_stale_temporaries(path);
+    descriptor = mkstemp(temporary);
+    if (descriptor < 0)
+        return -1;
+    file = fdopen(descriptor, "wb");
+    if (file == NULL) {
+        (void)close(descriptor);
+        (void)remove(temporary);
+        return -1;
+    }
+    written = fwrite(bytes, 1u, size, file);
+    if (written == size && fflush(file) == 0 && fsync(fileno(file)) == 0) {
+        if (fclose(file) == 0) {
+            closed = 1;
+            if (rename(temporary, path) == 0)
+                result = 0;
+        }
+    }
+    if (!closed)
+        (void)fclose(file);
+    if (result != 0)
+        (void)remove(temporary);
+    return result;
+}
+
+/*
  * Write a version-2 container holding the supplied records in ascending record
  * id. Any record passed as absent is simply left out of the directory, which is
  * how an absent Record 3 -- and, since TUGAS 2b, an absent color profile -- is
@@ -797,8 +1089,6 @@ static int write_container(const BouncePersistenceRecords *records12,
     uint32_t total;
     uint32_t i;
     char path[BOUNCE_PERSISTENCE_PATH_MAX];
-    FILE *file;
-    size_t written;
 
     if (records12 == NULL)
         return -1;
@@ -993,15 +1283,7 @@ static int write_container(const BouncePersistenceRecords *records12,
         return -1;
     if (ensure_directory(path) != 0)
         return -1;
-    file = fopen(path, "wb");
-    if (file == NULL)
-        return -1;
-    written = fwrite(container, 1u, total, file);
-    if (fclose(file) != 0)
-        return -1;
-    if (written != total)
-        return -1;
-    return 0;
+    return write_file_atomic(path, container, (size_t)total);
 }
 
 /*
@@ -1190,7 +1472,7 @@ static bool output_device_payload(char *out, size_t capacity, bool *present)
  * A failure here is never fatal, exactly as for every other write in this module:
  * Java's WriteToStore() swallows its IOException (BounceGame.java:413-414).
  */
-int bounce_persistence_save_t9_enabled(int32_t enabled)
+static int save_t9_enabled_impl(int32_t enabled)
 {
     BouncePersistenceRecords records12;
     BouncePersistenceRecord3 record3;
@@ -1226,6 +1508,17 @@ int bounce_persistence_save_t9_enabled(int32_t enabled)
         volume, have_volume, language, have_language,
         output_device, have_output_device) == 0;
     return ok ? 0 : -1;
+}
+
+int bounce_persistence_save_t9_enabled(int32_t enabled)
+{
+    int result;
+
+    if (transaction_lock() != 0)
+        return -1;
+    result = save_t9_enabled_impl(enabled);
+    transaction_unlock();
+    return result;
 }
 
 /*
@@ -1271,7 +1564,7 @@ int bounce_persistence_load_volume(int32_t *out_volume)
  * module: Java's WriteToStore() swallows its IOException
  * (BounceGame.java:413-414).
  */
-int bounce_persistence_save_volume(int32_t volume)
+static int save_volume_impl(int32_t volume)
 {
     BouncePersistenceRecords records12;
     BouncePersistenceRecord3 record3;
@@ -1310,6 +1603,17 @@ int bounce_persistence_save_volume(int32_t volume)
         &records12, &record3, have_record3, theme, true, t9, true, volume, true,
         language, have_language, output_device, have_output_device) == 0;
     return ok ? 0 : -1;
+}
+
+int bounce_persistence_save_volume(int32_t volume)
+{
+    int result;
+
+    if (transaction_lock() != 0)
+        return -1;
+    result = save_volume_impl(volume);
+    transaction_unlock();
+    return result;
 }
 
 
@@ -1380,7 +1684,7 @@ int bounce_persistence_load_language(int32_t *out_index, bool *out_present)
  * module: Java's WriteToStore() swallows its IOException
  * (BounceGame.java:413-414).
  */
-int bounce_persistence_save_language(int32_t index)
+static int save_language_impl(int32_t index)
 {
     BouncePersistenceRecords records12;
     BouncePersistenceRecord3 record3;
@@ -1416,6 +1720,17 @@ int bounce_persistence_save_language(int32_t index)
     return ok ? 0 : -1;
 }
 
+int bounce_persistence_save_language(int32_t index)
+{
+    int result;
+
+    if (transaction_lock() != 0)
+        return -1;
+    result = save_language_impl(index);
+    transaction_unlock();
+    return result;
+}
+
 int bounce_persistence_load_output_device(char *out, size_t capacity)
 {
     if (out == NULL || capacity == 0u)
@@ -1425,7 +1740,7 @@ int bounce_persistence_load_output_device(char *out, size_t capacity)
     return 0;
 }
 
-int bounce_persistence_save_output_device(const char *id)
+static int save_output_device_impl(const char *id)
 {
     BouncePersistenceRecords records12;
     BouncePersistenceRecord3 record3;
@@ -1461,8 +1776,19 @@ int bounce_persistence_save_output_device(const char *id)
     return ok ? 0 : -1;
 }
 
+int bounce_persistence_save_output_device(const char *id)
+{
+    int result;
 
-int bounce_persistence_save_theme_index(int32_t index)
+    if (transaction_lock() != 0)
+        return -1;
+    result = save_output_device_impl(id);
+    transaction_unlock();
+    return result;
+}
+
+
+static int save_theme_index_impl(int32_t index)
 {
     BouncePersistenceRecords records12;
     BouncePersistenceRecord3 record3;
@@ -1514,7 +1840,18 @@ int bounce_persistence_save_theme_index(int32_t index)
     return ok ? 0 : -1;
 }
 
-int bounce_persistence_save_record3(const BouncePersistenceRecord3 *in)
+int bounce_persistence_save_theme_index(int32_t index)
+{
+    int result;
+
+    if (transaction_lock() != 0)
+        return -1;
+    result = save_theme_index_impl(index);
+    transaction_unlock();
+    return result;
+}
+
+static int save_record3_impl(const BouncePersistenceRecord3 *in)
 {
     BouncePersistenceRecords records12;
     int32_t theme = 0;
@@ -1569,6 +1906,17 @@ int bounce_persistence_save_record3(const BouncePersistenceRecord3 *in)
         language, have_language, output_device, have_output_device);
 }
 
+int bounce_persistence_save_record3(const BouncePersistenceRecord3 *in)
+{
+    int result;
+
+    if (transaction_lock() != 0)
+        return -1;
+    result = save_record3_impl(in);
+    transaction_unlock();
+    return result;
+}
+
 /*
  * STEP 38-RESET -- remove Record 3, the Continue snapshot, from the store.
  *
@@ -1596,7 +1944,7 @@ int bounce_persistence_save_record3(const BouncePersistenceRecord3 *in)
  * availability from what it reads back, which bounce_app_flow's menu refresh already
  * does on every arrival.
  */
-int bounce_persistence_delete_record3(void)
+static int delete_record3_impl(void)
 {
     BouncePersistenceRecords records12;
     int32_t theme = 0;
@@ -1633,7 +1981,18 @@ int bounce_persistence_delete_record3(void)
         language, have_language, output_device, have_output_device);
 }
 
-int bounce_persistence_save_records_12_preserving_record3(
+int bounce_persistence_delete_record3(void)
+{
+    int result;
+
+    if (transaction_lock() != 0)
+        return -1;
+    result = delete_record3_impl();
+    transaction_unlock();
+    return result;
+}
+
+static int save_records_12_preserving_record3_impl(
     const BouncePersistenceRecords *in)
 {
     BouncePersistenceRecord3 existing;
@@ -1697,6 +2056,18 @@ int bounce_persistence_save_records_12_preserving_record3(
         output_device, have_output_device);
 }
 
+int bounce_persistence_save_records_12_preserving_record3(
+    const BouncePersistenceRecords *in)
+{
+    int result;
+
+    if (transaction_lock() != 0)
+        return -1;
+    result = save_records_12_preserving_record3_impl(in);
+    transaction_unlock();
+    return result;
+}
+
 int bounce_persistence_save(const BouncePersistenceRecords *in)
 {
     if (in == NULL)
@@ -1722,7 +2093,10 @@ int bounce_persistence_verify(void)
     static const char template[] = "/tmp/bounce-persist-XXXXXX";
     char root[sizeof template];
     char saved[BOUNCE_PERSISTENCE_PATH_MAX];
+    char saved_save_dir[BOUNCE_PERSISTENCE_PATH_MAX];
     int saved_ok;
+    int saved_save_ok;
+    int pushed = 0;
     BouncePersistenceRecords in;
     BouncePersistenceRecords out;
     FILE *file;
@@ -1737,9 +2111,16 @@ int bounce_persistence_verify(void)
     saved_ok = (getenv("XDG_DATA_HOME") != NULL);
     if (saved_ok)
         (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
+    saved_save_ok = (getenv("BOUNCE_SAVE_DIR") != NULL);
+    if (saved_save_ok)
+        (void)snprintf(saved_save_dir, sizeof saved_save_dir, "%s",
+                       getenv("BOUNCE_SAVE_DIR"));
 
     if (setenv("XDG_DATA_HOME", root, 1) != 0)
         goto done;
+    if (bounce_persistence_test_root_push(root) != 0)
+        goto done;
+    pushed = 1;
 
     /* 1. A missing store loads as "not loaded" with fresh-install defaults. */
     in.max_levels = 0;
@@ -2520,10 +2901,16 @@ int bounce_persistence_verify(void)
     ok = 0;
 
 done:
+    if (pushed)
+        (void)bounce_persistence_test_root_pop();
     if (saved_ok)
         (void)setenv("XDG_DATA_HOME", saved, 1);
     else
         (void)unsetenv("XDG_DATA_HOME");
+    if (saved_save_ok)
+        (void)setenv("BOUNCE_SAVE_DIR", saved_save_dir, 1);
+    else
+        (void)unsetenv("BOUNCE_SAVE_DIR");
     /* The temporary tree is deliberately left for the OS tmp cleaner; nothing
        under $HOME or the real XDG location was ever touched. */
     (void)root;

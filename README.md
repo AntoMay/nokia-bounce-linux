@@ -1,13 +1,18 @@
 ⚠️ **Work in Progress**
 
-> This project is an ongoing native Linux reconstruction of Nokia Bounce.
-> It is **not yet complete** and still requires further implementation,
-> verification, bug fixing, and refinement. The current build represents
-> the present state of the reconstruction and should not be considered a
-> final or complete release.
+> This project is an ongoing native Linux reconstruction of Nokia Bounce. It is **not yet complete** and still requires further implementation, verification, bug fixing, and refinement. The current build represents the present state of the reconstruction and should not be considered a final or complete release.
 >
-> Status rilis dan batasan yang diketahui (termasuk hasil audit save/Continue,
-> cheat/GodMode, settings, dan audio): `audit/publication-readiness-audit.md`.
+> Status rilis dan batasan yang diketahui (termasuk hasil audit save/Continue, cheat/GodMode, settings, dan audio): [`audit/publication-readiness-audit.md`](audit/publication-readiness-audit.md).
+
+### Dokumentasi tambahan
+
+- [Publication readiness audit](audit/publication-readiness-audit.md) — status kesiapan publikasi dan batasan rekonstruksi.
+- [Final release readiness audit](reports/FINAL_RELEASE_READINESS_AUDIT.md) — keputusan rilis akhir beserta bukti dan checklist status.
+- [Bug status register](reports/BUG_STATUS_REGISTER.md) — **register bug terpadu** dari Critical hingga Low, termasuk item yang belum dikerjakan.
+- [Release blocker fixes](reports/RELEASE_BLOCKERS_FIX.md) — penutupan RC-15/RC-17 dan validasi ulang terkait.
+- [Release candidate validation](reports/RELEASE_CANDIDATE_VALIDATION.md) — matriks RC-01–RC-21 dan addendum validasi.
+- [Persistence audit and fix](reports/PERSISTENCE_AUDIT_AND_FIX.md) — isolasi save, precedence, atomic write, dan perbaikan terkait.
+- [Audio settings and scroll fix](reports/AUDIO_SETTINGS_SCROLL_FIX.md) — perbaikan halaman Settings → Audio dan regresi scrollbar.
 
 ## Screenshots
 
@@ -96,14 +101,21 @@ It builds with `gradlew build` but there is no point in that at the moment since
 The native Linux slice builds with the project Makefile, from the repository root:
 
 ```
-make -C native/app            # produces native/app/bounce_vertical_slice
-make -C native/app check      # self-tests; rc=0 and an empty stderr
-make -C native/app run        # runs the game
+make -C native/app                       # produces native/app/bounce_vertical_slice
+make -C native/app check                 # self-tests; rc=0 and an empty stderr
+make -C native/app run                   # runs the game
+./native/app/tools/build_appimage.sh     # produces dist/Bounce-x86_64.AppImage
 ```
 
 CI runs the same gate — strict build, `make check` with an empty-stderr
-contract, all `check-*` targets, ASan/UBSan + TSan passes, and a
-minimal-dependency build/test pass — from `.github/workflows/ci.yml`.
+contract, explicit `INSTRUCTIONS-SCROLL` and `AUDIO-SCROLL` regression
+assertions, all `check-*` targets, ASan/UBSan + TSan passes, and a
+minimal-dependency build/test pass — from `.github/workflows/ci.yml`. A separate
+job builds the AppImage, runs `--check` from inside the packaged binary, and
+uploads `Bounce-x86_64.AppImage` as an artifact.
+
+Validation history and the consolidated Critical → Low bug status register are
+under `reports/`; start with [`BUG_STATUS_REGISTER.md`](reports/BUG_STATUS_REGISTER.md).
 
 The binary must be run from the repository root, because it resolves level and
 asset paths relative to it:

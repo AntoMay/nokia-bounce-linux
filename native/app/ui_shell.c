@@ -430,6 +430,64 @@ static unsigned int theme_first_row(unsigned int count, unsigned int selected)
 }
 
 /*
+ * AUDIO SETTINGS WINDOWING -- GUI ONLY, no flow or persistence state.
+ *
+ * The four audio rows start at y=66 with a 14 px pitch, so the OUTPUT DEVICE
+ * row landed at y=108. Its highlight band (y-2 .. y+11) ended at y=119, on top
+ * of the ESC BACK hint at y=115: the device picker looked as if it had hit the
+ * bottom of the page. The Theme page already has the right answer -- a window
+ * of rows whose first row is DERIVED from the selection, plus the shared
+ * scrollbar. Reuse that policy here instead of inventing a second gesture.
+ *
+ * Three rows fit without the collision. The offset is not stored, so there is
+ * nothing to persist, restore or invalidate. UP/DOWN still only move the
+ * selection (the flow owns that), and LEFT/RIGHT still only change volume or
+ * cycle the output device; scrolling is a side effect of where the highlight
+ * is, exactly as on the Theme page.
+ */
+#define BOUNCE_UI_AUDIO_VISIBLE_ROWS 3u
+#define BOUNCE_UI_AUDIO_ROW_Y0 66
+#define BOUNCE_UI_AUDIO_ROW_PITCH 14
+/* y=104 for the unscrolled VOLUME row: 66 + 2*14 + 10. */
+#define BOUNCE_UI_AUDIO_SLIDER_DY 10
+
+static unsigned int audio_first_row(const BounceAppFlow *flow)
+{
+    unsigned int count;
+    unsigned int selected;
+    int first;
+    int last;
+
+    if (flow == NULL)
+        return 0u;
+    count = bounce_app_flow_settings_list_count(flow);
+    if (count <= BOUNCE_UI_AUDIO_VISIBLE_ROWS)
+        return 0u;
+    selected = bounce_app_flow_settings_selected_index(flow);
+    last = (int)count - (int)BOUNCE_UI_AUDIO_VISIBLE_ROWS;
+    first = (int)selected - (int)(BOUNCE_UI_AUDIO_VISIBLE_ROWS - 1u);
+    if (first < 0)
+        first = 0;
+    if (first > last)
+        first = last;
+    return (unsigned int)first;
+}
+
+static int audio_row_y(unsigned int row, unsigned int first)
+{
+    if (row < first)
+        return BOUNCE_UI_AUDIO_ROW_Y0;
+    return BOUNCE_UI_AUDIO_ROW_Y0
+        + (int)(row - first) * BOUNCE_UI_AUDIO_ROW_PITCH;
+}
+
+static int audio_slider_y(unsigned int first)
+{
+    return audio_row_y(BOUNCE_SETTINGS_AUDIO_ROW_VOLUME, first)
+        + BOUNCE_UI_AUDIO_SLIDER_DY;
+}
+
+/*
  * THE SCROLLBAR, AS ONE FUNCTION BOTH PAGES CALL.
  *
  * This is the Theme page's scroll indicator with its geometry taken as
@@ -1786,11 +1844,11 @@ static bool ui_point_in_row(int y, int row_y, int row_h)
  * in tens was not that -- it hid the position, and it could not land on 7 or 43,
  * which the reference can.
  *
- * WHY IT SITS UNDER ITS OWN ROW. The three Audio rows are at y = 66, 80 and 94, and
- * the 5x7 glyph is 7 px tall, so the band below y = 101 is free on this page --
- * STEP 38-RESET-UI removed the ESC BACK footer that used to occupy it. A track the
- * width of the label column reads as one control rather than as decoration attached
- * to a number.
+ * WHY IT SITS UNDER ITS OWN ROW. The track follows the VOLUME row through
+ * audio_slider_y(): y = 104 at the top of the window, y = 90 once the DEVICE row
+ * has scrolled it up. It is painted AFTER the row bands so the highlight cannot
+ * mask it at either offset. STEP 38-RESET-UI removed the old ESC BACK footer that
+ * used to sit under the unscrolled track.
  *
  * THESE LIVE HERE, ABOVE BOTH USES, NOT NEXT TO THE RENDERER. The pointer mapping
  * bounce_ui_shell_volume_from_track_x() and the drawing routine both need them, and
@@ -1798,7 +1856,6 @@ static bool ui_point_in_row(int y, int row_y, int row_h)
  * them at all.
  */
 #define BOUNCE_UI_VOLUME_SLIDER_X 36
-#define BOUNCE_UI_VOLUME_SLIDER_Y 104
 #define BOUNCE_UI_VOLUME_SLIDER_WIDTH 84
 #define BOUNCE_UI_VOLUME_SLIDER_HEIGHT 3
 #define BOUNCE_UI_VOLUME_THUMB_WIDTH 5
@@ -1845,16 +1902,16 @@ unsigned int bounce_ui_shell_volume_from_track_x(int x)
 /*
  * THE HIT BAND AROUND THE SLIDER. The drawn track is three pixels tall and the thumb
  * seven, so the band is deliberately taller than either: a pointer user aiming at a
- * five-pixel thumb should not have to hit three pixels of track to move it. It sits
- * below the Audio rows (y = 66, 80, 94) and overlaps nothing, so a click on the volume
- * row's own text cannot be mistaken for a drag on the slider.
+ * five-pixel thumb should not have to hit three pixels of track to move it. Its y
+ * follows the scrolled slider; it is tested before the row bands, so a click on it
+ * is always treated as a drag rather than as a row selection.
  */
-static int ui_point_in_volume_slider(int x, int y)
+static int ui_point_in_volume_slider(int x, int y, int slider_y)
 {
     return x >= BOUNCE_UI_VOLUME_SLIDER_X - 2
         && x <= BOUNCE_UI_VOLUME_SLIDER_X + BOUNCE_UI_VOLUME_SLIDER_WIDTH + 1
-        && y >= BOUNCE_UI_VOLUME_SLIDER_Y - 5
-        && y <= BOUNCE_UI_VOLUME_SLIDER_Y + BOUNCE_UI_VOLUME_SLIDER_HEIGHT + 4;
+        && y >= slider_y - 5
+        && y <= slider_y + BOUNCE_UI_VOLUME_SLIDER_HEIGHT + 4;
 }
 
 int bounce_ui_shell_handle_click(
@@ -1983,7 +2040,8 @@ int bounce_ui_shell_handle_click(
         if (bounce_app_flow_settings_page(flow) == BOUNCE_SETTINGS_PAGE_AUDIO
             && bounce_app_flow_settings_selected_index(flow)
                 == BOUNCE_SETTINGS_AUDIO_ROW_VOLUME
-            && ui_point_in_volume_slider(x, y)) {
+            && ui_point_in_volume_slider(
+                   x, y, audio_slider_y(audio_first_row(flow)))) {
             flow->settings.volume = bounce_ui_shell_volume_from_track_x(x);
             return 1;
         }
@@ -2081,11 +2139,17 @@ int bounce_ui_shell_handle_click(
          */
         if (bounce_app_flow_settings_page(flow) == BOUNCE_SETTINGS_PAGE_AUDIO) {
             const unsigned int count = bounce_app_flow_settings_list_count(flow);
+            const unsigned int first = audio_first_row(flow);
+            unsigned int slot;
 
-            for (index = 0u; index < count; ++index) {
-                const int row_y = 66 + (int)index * 14;
-
-                if (!ui_point_in_row(y, row_y, BOUNCE_UI_SETTINGS_ROOT_ROW_HIT_H))
+            for (slot = 0u; slot < BOUNCE_UI_AUDIO_VISIBLE_ROWS; ++slot) {
+                index = first + slot;
+                if (index >= count)
+                    break;
+                if (!ui_point_in_row(
+                        y,
+                        audio_row_y(index, first),
+                        BOUNCE_UI_SETTINGS_ROOT_ROW_HIT_H))
                     continue;
                 if (bounce_app_flow_settings_selected_index(flow) == index) {
                     input = BOUNCE_UI_INPUT_SELECT;
@@ -3457,8 +3521,10 @@ const uint32_t back = ui->accent;
         const unsigned int volume = bounce_app_flow_settings_volume(flow);
         const unsigned int applied_device
             = bounce_app_flow_settings_applied_output_device_index(flow);
+        const unsigned int first = audio_first_row(flow);
         unsigned int row;
         int y;
+        int slider_y = -1;
 
         if (draw_centered_placeholder_text(
                 renderer,
@@ -3472,7 +3538,9 @@ const uint32_t back = ui->accent;
                    muted) != 0)
             return -1;
 
-        for (row = 0u; row < limit; ++row) {
+        for (row = first;
+             row < limit && row < first + BOUNCE_UI_AUDIO_VISIBLE_ROWS;
+             ++row) {
             const uint32_t row_color
                 = (row == selected) ? selected_text : text;
             const uint32_t mark_color
@@ -3496,7 +3564,7 @@ const uint32_t back = ui->accent;
                 marker = "*";
             }
 
-            y = 66 + (int)row * 14;
+            y = audio_row_y(row, first);
             if (row == selected
                 && bounce_renderer_fill_rect(
                         renderer, 12, y - 2, 104, 13, highlight) != 0)
@@ -3538,16 +3606,12 @@ const uint32_t back = ui->accent;
                     || draw_placeholder_text(
                            renderer, 36, y, tr(value_keys[row]), row_color) != 0
                     || draw_placeholder_text(
-                           renderer, 80, y, volume_text, row_color) != 0
-                    || draw_volume_slider(
-                           renderer,
-                           BOUNCE_UI_VOLUME_SLIDER_X,
-                           BOUNCE_UI_VOLUME_SLIDER_Y,
-                           volume,
-                           muted,
-                           row_color,
-                           back) != 0)
+                           renderer, 80, y, volume_text, row_color) != 0)
                     return -1;
+                /* Drawn AFTER the rows below: the scrolled DEVICE highlight
+                 * passes over the slider's last two rows, and the track must
+                 * stay on top of the band rather than being masked by it. */
+                slider_y = audio_slider_y(first);
             } else {
                 if (draw_placeholder_text(renderer, 24, y, marker, mark_color) != 0
                     || draw_placeholder_text(
@@ -3555,6 +3619,32 @@ const uint32_t back = ui->accent;
                     return -1;
             }
         }
+        if (slider_y >= 0
+            && draw_volume_slider(
+                   renderer,
+                   BOUNCE_UI_VOLUME_SLIDER_X,
+                   slider_y,
+                   volume,
+                   muted,
+                   (selected == BOUNCE_SETTINGS_AUDIO_ROW_VOLUME)
+                       ? selected_text
+                       : text,
+                   back) != 0)
+            return -1;
+        /* The same indicator the Theme and Instructions pages use, with the
+         * Audio window's geometry. Four rows and a three-row window means it
+         * is always present: there is always one row just out of view.
+         * x=121, not the Theme page's 118: the volume track overhangs to x=119
+         * on this page, and a shared-x scrollbar masked its last two pixels. */
+        if (ui_draw_scrollbar(
+                renderer,
+                121,
+                BOUNCE_UI_AUDIO_ROW_Y0,
+                BOUNCE_UI_AUDIO_VISIBLE_ROWS * BOUNCE_UI_AUDIO_ROW_PITCH,
+                count,
+                BOUNCE_UI_AUDIO_VISIBLE_ROWS,
+                first) != 0)
+            return -1;
     } else if (bounce_app_flow_settings_page(flow)
                == BOUNCE_SETTINGS_PAGE_RESET) {
         /*

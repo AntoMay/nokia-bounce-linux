@@ -45,6 +45,12 @@
 #define BOUNCE_LEVEL001_PATH \
     "src/main/resources/levels/J2MElvl.001"
 
+/* Persistence test scopes are defined with the store guard below; declare the
+ * interface here so verifiers registered earlier in this translation unit can
+ * use the same isolation mechanism as main(). */
+static int bounce_persistence_scope_enter(const char *root);
+static void bounce_persistence_scope_leave(void);
+
 /*
  * STEP 14B-34-H -- EXPLICIT AUDIO DEVICE CONFIGURATION (owner decision:
  * Option B of STEP 14B-34-G).
@@ -24371,6 +24377,7 @@ static int verify_language_boot_restore(void)
     bool had_lang = old_lang != NULL;
     int32_t language_before = 0;
     bool language_present_before = false;
+    bool absent_scope = false;
     int result = -1;
 
     if (had_save)
@@ -24408,8 +24415,9 @@ static int verify_language_boot_restore(void)
         char absent_root[] = "/tmp/bounce-g4lang-XXXXXX";
 
         if (mkdtemp(absent_root) == NULL
-            || setenv("BOUNCE_SAVE_DIR", absent_root, 1) != 0)
+            || bounce_persistence_scope_enter(absent_root) != 0)
             goto out;
+        absent_scope = true;
     }
     memset(&app, 0, sizeof app);
     bounce_app_flow_init(&app.flow);
@@ -24429,6 +24437,8 @@ static int verify_language_boot_restore(void)
 
     result = 0;
 out:
+    if (absent_scope)
+        bounce_persistence_scope_leave();
     if (had_save)
         (void)setenv("BOUNCE_SAVE_DIR", copy_save, 1);
     else
@@ -25860,8 +25870,6 @@ static int verify_continue_publication(void)
 {
     static const char template[] = "/tmp/bounce-continue-XXXXXX";
     char root[sizeof template];
-    char saved[512];
-    int saved_ok;
     BounceApp app;
     X11PresentationContext context;
     XEvent event;
@@ -25884,10 +25892,7 @@ static int verify_continue_publication(void)
     memcpy(root, template, sizeof root);
     if (mkdtemp(root) == NULL)
         return -1;
-    saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-    if (saved_ok)
-        (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-    if (setenv("XDG_DATA_HOME", root, 1) != 0)
+    if (bounce_persistence_scope_enter(root) != 0)
         return -1;
 
     /* ---------- PHASE A: a stale Continue must not survive a game over ---------- */
@@ -25997,10 +26002,8 @@ static int verify_continue_publication(void)
     }
     bounce_game_shutdown(&app);
 
-    if (saved_ok)
-        (void)setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void)unsetenv("XDG_DATA_HOME");
+    bounce_persistence_scope_leave();
+
 
     if (!stale_primed
         || !gameover_store_inert
@@ -27418,8 +27421,6 @@ static int verify_record3_terminal_b1_contract(void)
     char root[sizeof template];
     /* persistence.h keeps BOUNCE_PERSISTENCE_PATH_MAX private to its own
      * translation unit, so the saved value is copied into a local buffer. */
-    char saved[1024];
-    int saved_ok;
     BounceApp app;
     BouncePersistenceRecord3 back;
     bool present = false;
@@ -27468,10 +27469,7 @@ static int verify_record3_terminal_b1_contract(void)
         bounce_game_release_level(&app);
         return -1;
     }
-    saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-    if (saved_ok)
-        (void) snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-    if (setenv("XDG_DATA_HOME", root, 1) != 0) {
+    if (bounce_persistence_scope_enter(root) != 0) {
         bounce_game_release_level(&app);
         return -1;
     }
@@ -27524,10 +27522,7 @@ static int verify_record3_terminal_b1_contract(void)
         prime.tile_y = 2;
         if (bounce_persistence_save_record3(&prime) != 0) {
             bounce_game_release_level(&app);
-            if (saved_ok)
-                (void) setenv("XDG_DATA_HOME", saved, 1);
-            else
-                (void) unsetenv("XDG_DATA_HOME");
+            bounce_persistence_scope_leave();
             return -1;
         }
 
@@ -27540,10 +27535,7 @@ static int verify_record3_terminal_b1_contract(void)
                 || bounce_game_enter_menu(&nav) != 0) {
                 bounce_game_shutdown(&nav);
                 bounce_game_release_level(&app);
-                if (saved_ok)
-                    (void) setenv("XDG_DATA_HOME", saved, 1);
-                else
-                    (void) unsetenv("XDG_DATA_HOME");
+                bounce_persistence_scope_leave();
                 return -1;
             }
             for (step = 0u; step < sizeof round_trips / sizeof round_trips[0];
@@ -27554,10 +27546,7 @@ static int verify_record3_terminal_b1_contract(void)
                             &nav.flow, BOUNCE_MENU_DIRECTION_DOWN) != 0) {
                         bounce_game_shutdown(&nav);
                         bounce_game_release_level(&app);
-                        if (saved_ok)
-                            (void) setenv("XDG_DATA_HOME", saved, 1);
-                        else
-                            (void) unsetenv("XDG_DATA_HOME");
+                        bounce_persistence_scope_leave();
                         return -1;
                     }
                 }
@@ -27566,10 +27555,7 @@ static int verify_record3_terminal_b1_contract(void)
                     || bounce_game_sync_ui_state(&nav) != 0) {
                     bounce_game_shutdown(&nav);
                     bounce_game_release_level(&app);
-                    if (saved_ok)
-                        (void) setenv("XDG_DATA_HOME", saved, 1);
-                    else
-                        (void) unsetenv("XDG_DATA_HOME");
+                    bounce_persistence_scope_leave();
                     return -1;
                 }
             }
@@ -27586,20 +27572,15 @@ static int verify_record3_terminal_b1_contract(void)
                 || back.tile_x != prime.tile_x
                 || back.tile_y != prime.tile_y) {
                 bounce_game_release_level(&app);
-                if (saved_ok)
-                    (void) setenv("XDG_DATA_HOME", saved, 1);
-                else
-                    (void) unsetenv("XDG_DATA_HOME");
+                bounce_persistence_scope_leave();
                 return -1;
             }
         }
         sub_screen_no_write_ok = true;
     }
 
-    if (saved_ok)
-        (void) setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void) unsetenv("XDG_DATA_HOME");
+    bounce_persistence_scope_leave();
+
 
     if (!game_over_b1_ok)
         ++bad;
@@ -28158,8 +28139,6 @@ static int verify_continue_entry_wiring(void)
     BounceApp app;
     BouncePersistenceRecord3 record;
     char root[] = "/tmp/bounce-continue-XXXXXX";
-    char saved[512];
-    bool saved_ok;
     bool absent_ok;
     bool b1_zero_ok;
     bool b1_two_ok;
@@ -28176,10 +28155,7 @@ static int verify_continue_entry_wiring(void)
 
     if (mkdtemp(root) == NULL)
         return -1;
-    saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-    if (saved_ok)
-        (void) snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-    if (setenv("XDG_DATA_HOME", root, 1) != 0)
+    if (bounce_persistence_scope_enter(root) != 0)
         return -1;
 
     /* ---- A. availability across the four record states ---- */
@@ -28557,18 +28533,14 @@ static int verify_continue_entry_wiring(void)
         terminal_ok ? "yes" : "no",
         bad == 0 ? "PASS" : "FAIL");
 
-    if (saved_ok)
-        (void) setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void) unsetenv("XDG_DATA_HOME");
+    bounce_persistence_scope_leave();
+
     return bad == 0 ? 0 : -1;
 
 failure:
     bounce_game_release_level(&app);
-    if (saved_ok)
-        (void) setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void) unsetenv("XDG_DATA_HOME");
+    bounce_persistence_scope_leave();
+
     return -1;
 }
 
@@ -31173,8 +31145,6 @@ static int verify_x11_dispatch_event(void)
 {
     static const char template[] = "/tmp/bounce-dispatch-XXXXXX";
     char root[sizeof template];
-    char saved[512];
-    int saved_ok;
     BounceApp app;
     X11PresentationContext context;
     XEvent event;
@@ -31197,10 +31167,7 @@ static int verify_x11_dispatch_event(void)
     memcpy(root, template, sizeof root);
     if (mkdtemp(root) == NULL)
         return -1;
-    saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-    if (saved_ok)
-        (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-    if (setenv("XDG_DATA_HOME", root, 1) != 0)
+    if (bounce_persistence_scope_enter(root) != 0)
         return -1;
 
     /*
@@ -31557,10 +31524,8 @@ static int verify_x11_dispatch_event(void)
     spoof_ignored_ok = (stored == 3 && context.running != 0);
     bounce_game_shutdown(&app);
 
-    if (saved_ok)
-        (void)setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void)unsetenv("XDG_DATA_HOME");
+    bounce_persistence_scope_leave();
+
 
     printf("X11-DISPATCH d21_armed=%s d21_no_af=%s d21_wrong_state=%s"
            " d19_cleared=%s d19_other_key=%s"
@@ -31585,10 +31550,8 @@ static int verify_x11_dispatch_event(void)
     return bad == 0 ? 0 : -1;
 
 failure:
-    if (saved_ok)
-        (void)setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void)unsetenv("XDG_DATA_HOME");
+    bounce_persistence_scope_leave();
+
     return -1;
 }
 
@@ -32268,6 +32231,104 @@ static int verify_instructions_scroll(void)
            theme_bottom_ok ? "yes" : "no",
            theme_moves_ok ? "yes" : "no",
            bad == 0 ? "PASS" : "FAIL");
+    return bad == 0 ? 0 : -1;
+}
+
+/*
+ * AUDIO SETTINGS SCROLL -- the device picker must not hit the page bottom.
+ *
+ * The unscrolled four-row page put the OUTPUT DEVICE highlight at y=106..119,
+ * over the ESC BACK hint at y=115. This verifier is pixel-based for the same
+ * reason the Instructions one is: the defect was in what got painted, not in
+ * the flow's selected index. It checks the scrolled page's row band, the old
+ * bottom band, the shared scrollbar's thumb position, and a negative control
+ * that a click at the OLD y is inert after the window moves.
+ */
+static int verify_audio_settings_scroll(void)
+{
+    BounceSurface *surface;
+    BounceRenderer *renderer;
+    BounceAppFlow flow;
+    const BounceUiPalette *palette = bounce_ui_shell_palette();
+    int bad = 0;
+    int top_hits;
+    int bottom_hits;
+    int lane_top;
+    int lane_bottom;
+
+    surface = bounce_surface_create();
+    if (surface == NULL)
+        return -1;
+    renderer = bounce_renderer_create(surface);
+    if (renderer == NULL) {
+        bounce_surface_destroy(surface);
+        return -1;
+    }
+    bounce_app_flow_init(&flow);
+    flow.state = BOUNCE_APP_STATE_SETTINGS;
+    flow.settings.page = BOUNCE_SETTINGS_PAGE_AUDIO;
+
+    /* Top of the window: the thumb sits at the top, and the bottom band is clear. */
+    flow.settings.selected_index = BOUNCE_SETTINGS_AUDIO_ROW_ON;
+    if (bounce_ui_shell_render_settings(surface, renderer, &flow) != 0)
+        ++bad;
+    /* x=121..122, clear of the volume track that ends at x=119. */
+    lane_top = instr_lane_scan(
+        surface, 121, 122, 66, 74, palette->accent, NULL, NULL);
+    lane_bottom = instr_lane_scan(
+        surface, 121, 122, 99, 107, palette->accent, NULL, NULL);
+    if (!(lane_top > 0 && lane_bottom == 0)) {
+        fprintf(stderr,
+                "audio scroll: top-of-window thumb top=%d bottom=%d\n",
+                lane_top, lane_bottom);
+        ++bad;
+    }
+    bottom_hits = instr_lane_scan(
+        surface, 12, 115, 110, 118, palette->highlight, NULL, NULL);
+    if (bottom_hits != 0) {
+        fprintf(stderr, "audio scroll: highlight painted in the bottom band\n");
+        ++bad;
+    }
+
+    /* Device selected: the window shifts up one row, thumb moves to the bottom. */
+    flow.settings.selected_index = BOUNCE_SETTINGS_AUDIO_ROW_OUTPUT_DEVICE;
+    if (bounce_ui_shell_render_settings(surface, renderer, &flow) != 0)
+        ++bad;
+    top_hits = instr_lane_scan(
+        surface, 12, 115, 92, 98, palette->highlight, NULL, NULL);
+    bottom_hits = instr_lane_scan(
+        surface, 12, 115, 110, 118, palette->highlight, NULL, NULL);
+    lane_top = instr_lane_scan(
+        surface, 121, 122, 66, 74, palette->accent, NULL, NULL);
+    lane_bottom = instr_lane_scan(
+        surface, 121, 122, 99, 107, palette->accent, NULL, NULL);
+    if (!(top_hits > 0 && bottom_hits == 0
+          && lane_top == 0 && lane_bottom > 0)) {
+        fprintf(stderr,
+                "audio scroll: device band=%d bottom=%d thumb top=%d bottom=%d\n",
+                top_hits, bottom_hits, lane_top, lane_bottom);
+        ++bad;
+    }
+    /* Negative control: y=111 was inside the old device row's hit band and is
+     * outside both the scrolled row and the bottom BACK band (y >= 112). */
+    if (bounce_ui_shell_handle_click(&flow, 40, 111) != 0
+        || flow.settings.selected_index
+            != BOUNCE_SETTINGS_AUDIO_ROW_OUTPUT_DEVICE) {
+        fprintf(stderr, "audio scroll: a click at the old device y changed it\n");
+        ++bad;
+    }
+
+    (void)printf("AUDIO-SCROLL device_window=%s bottom_clear=%s"
+                 " thumb_moves=%s negative_control=%s %s\n",
+                 top_hits > 0 ? "yes" : "no",
+                 bottom_hits == 0 ? "yes" : "no",
+                 lane_top == 0 && lane_bottom > 0 ? "yes" : "no",
+                 flow.settings.selected_index
+                     == BOUNCE_SETTINGS_AUDIO_ROW_OUTPUT_DEVICE
+                     ? "yes" : "no",
+                 bad == 0 ? "PASS" : "FAIL");
+    bounce_renderer_destroy(renderer);
+    bounce_surface_destroy(surface);
     return bad == 0 ? 0 : -1;
 }
 
@@ -33603,8 +33664,6 @@ static int verify_numeric_keypad(void)
     BounceAppFlow flow;
     static const char template[] = "/tmp/bounce-t9-XXXXXX";
     char root[sizeof template];
-    char saved[512];
-    int saved_ok;
     bool up, down, left, right;
     uint64_t held;
     BounceInputSource source;
@@ -34003,10 +34062,7 @@ static int verify_numeric_keypad(void)
     memcpy(root, template, sizeof root);
     if (mkdtemp(root) == NULL)
         return -1;
-    saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-    if (saved_ok)
-        (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-    if (setenv("XDG_DATA_HOME", root, 1) != 0)
+    if (bounce_persistence_scope_enter(root) != 0)
         return -1;
     if (bounce_persistence_save_theme_index(7) != 0
         || bounce_persistence_save_t9_enabled(1) != 0) {
@@ -34135,10 +34191,8 @@ static int verify_numeric_keypad(void)
      */
     bounce_game_shutdown(&app);
     persisted = 1;
-    if (saved_ok)
-        (void)setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void)unsetenv("XDG_DATA_HOME");
+    bounce_persistence_scope_leave();
+
 
     printf("KEYPAD numlock=%s no_digit_clash=%s on_jump=%s on_dirs=%s"
            " off_inert=%s qwerty=%s level_digits=%s persisted=%s expected="
@@ -34287,8 +34341,6 @@ static int verify_keypad_full_range(void)
         { "3_down_right", XK_KP_3, XK_KP_Next,  false, true,  false, true,  false, false }
     };
     char root[sizeof template];
-    char saved[512];
-    int saved_ok;
     BounceApp app;
     KeypadProbe probe;
     size_t row;
@@ -34309,10 +34361,7 @@ static int verify_keypad_full_range(void)
     memcpy(root, template, sizeof root);
     if (mkdtemp(root) == NULL)
         return -1;
-    saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-    if (saved_ok)
-        (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-    if (setenv("XDG_DATA_HOME", root, 1) != 0)
+    if (bounce_persistence_scope_enter(root) != 0)
         return -1;
 
     /*
@@ -34640,10 +34689,8 @@ static int verify_keypad_full_range(void)
            persisted ? "yes" : "no",
            bad == 0 ? "PASS" : "FAIL");
 
-    if (saved_ok)
-        (void)setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void)unsetenv("XDG_DATA_HOME");
+    bounce_persistence_scope_leave();
+
     return bad == 0 ? 0 : -1;
 }
 
@@ -36029,8 +36076,6 @@ static int verify_reset_to_default(void)
     char root[sizeof template];
     /* persistence.h keeps BOUNCE_PERSISTENCE_PATH_MAX private to its own
      * translation unit, so the saved value is copied into a local buffer. */
-    char saved[1024];
-    int saved_ok;
     X11PresentationContext context;
     XEvent event;
     BounceApp app;
@@ -36069,10 +36114,7 @@ static int verify_reset_to_default(void)
         fprintf(stderr, "reset: could not create a private store root\n");
         return -1;
     }
-    saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-    if (saved_ok)
-        (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-    if (setenv("XDG_DATA_HOME", root, 1) != 0) {
+    if (bounce_persistence_scope_enter(root) != 0) {
         fprintf(stderr, "reset: could not publish the private store root\n");
         return -1;
     }
@@ -36551,10 +36593,8 @@ static int verify_reset_to_default(void)
     }
 
 finish:
-    if (saved_ok)
-        (void)setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void)unsetenv("XDG_DATA_HOME");
+    bounce_persistence_scope_leave();
+
     /*
      * The root is left in place, exactly as verify_record3_terminal_b1_contract()
      * leaves its own. It is not empty -- the store wrote a bounce/ subdirectory
@@ -37073,8 +37113,6 @@ static int verify_continue_survives_submenus(void)
 {
     static const char template[] = "/tmp/bounce-continue-XXXXXX";
     char root[sizeof template];
-    char saved[1024];
-    int saved_ok;
     X11PresentationContext context;
     XEvent event;
     BounceApp app;
@@ -37095,10 +37133,7 @@ static int verify_continue_survives_submenus(void)
         fprintf(stderr, "continue-return: could not create a private store root\n");
         return -1;
     }
-    saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-    if (saved_ok)
-        (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-    if (setenv("XDG_DATA_HOME", root, 1) != 0) {
+    if (bounce_persistence_scope_enter(root) != 0) {
         fprintf(stderr, "continue-return: could not publish the private store root\n");
         return -1;
     }
@@ -37268,10 +37303,8 @@ finish:
      * This guard repoints XDG_DATA_HOME at its own roots several times, so it restores
      * the caller's on the way out exactly as the rest of the file's I/O guards do.
      */
-    if (saved_ok)
-        (void)setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void)unsetenv("XDG_DATA_HOME");
+    bounce_persistence_scope_leave();
+
     return bad == 0 ? 0 : -1;
 }
 
@@ -37326,8 +37359,109 @@ finish:
  *   pointer would make the guard compare the private root against itself, always pass.
  */
 static char *bounce_check_original_xdg = NULL;
+/* BOUNCE_SAVE_DIR after --save has been applied; restored before the game. */
+static char *bounce_check_original_save_dir = NULL;
 /* The private root the self-test runs against; see main(). */
 static char bounce_check_private_root[64] = { 0 };
+
+/*
+ * PERSISTENCE TEST SCOPE -- explicit isolation for every verifier that touches
+ * the store. One scope captures BOUNCE_SAVE_DIR and XDG_DATA_HOME by value,
+ * publishes a private root through persistence.c's test-root stack, and puts
+ * both variables back on leave, including when the original variable was unset
+ * or empty. Scopes nest, so main()'s run-wide root can contain a per-verifier
+ * root without either losing track of what to restore.
+ */
+#define BOUNCE_TEST_SCOPE_DEPTH 8u
+typedef struct BounceTestScope {
+    char *saved_dir;
+    char *saved_xdg;
+    int had_save_dir;
+    int had_xdg;
+    int pushed;
+} BounceTestScope;
+
+static BounceTestScope bounce_test_scopes[BOUNCE_TEST_SCOPE_DEPTH];
+static unsigned int bounce_test_scope_depth;
+
+static int bounce_test_env_capture(const char *name, char **copy, int *had)
+{
+    const char *value = getenv(name);
+    size_t length;
+
+    *copy = NULL;
+    *had = (value != NULL);
+    if (value == NULL)
+        return 0;
+    length = strlen(value) + 1u;
+    *copy = (char *)malloc(length);
+    if (*copy == NULL)
+        return -1;
+    memcpy(*copy, value, length);
+    return 0;
+}
+
+static void bounce_test_env_release(BounceTestScope *scope)
+{
+    if (scope->had_save_dir)
+        (void)setenv("BOUNCE_SAVE_DIR", scope->saved_dir, 1);
+    else
+        (void)unsetenv("BOUNCE_SAVE_DIR");
+    if (scope->had_xdg)
+        (void)setenv("XDG_DATA_HOME", scope->saved_xdg, 1);
+    else
+        (void)unsetenv("XDG_DATA_HOME");
+    free(scope->saved_dir);
+    free(scope->saved_xdg);
+    memset(scope, 0, sizeof *scope);
+}
+
+static int bounce_persistence_scope_enter(const char *root)
+{
+    BounceTestScope *scope;
+
+    if (bounce_test_scope_depth >= BOUNCE_TEST_SCOPE_DEPTH)
+        return -1;
+    scope = &bounce_test_scopes[bounce_test_scope_depth];
+    memset(scope, 0, sizeof *scope);
+    if (bounce_test_env_capture("BOUNCE_SAVE_DIR", &scope->saved_dir,
+                                &scope->had_save_dir) != 0
+        || bounce_test_env_capture("XDG_DATA_HOME", &scope->saved_xdg,
+                                   &scope->had_xdg) != 0) {
+        free(scope->saved_dir);
+        free(scope->saved_xdg);
+        memset(scope, 0, sizeof *scope);
+        return -1;
+    }
+    if (bounce_persistence_test_root_push(root) != 0) {
+        free(scope->saved_dir);
+        free(scope->saved_xdg);
+        memset(scope, 0, sizeof *scope);
+        return -1;
+    }
+    scope->pushed = 1;
+    if (setenv("BOUNCE_SAVE_DIR", root, 1) != 0
+        || setenv("XDG_DATA_HOME", root, 1) != 0) {
+        (void)bounce_persistence_test_root_pop();
+        bounce_test_env_release(scope);
+        return -1;
+    }
+    ++bounce_test_scope_depth;
+    return 0;
+}
+
+static void bounce_persistence_scope_leave(void)
+{
+    BounceTestScope *scope;
+
+    if (bounce_test_scope_depth == 0u)
+        return;
+    --bounce_test_scope_depth;
+    scope = &bounce_test_scopes[bounce_test_scope_depth];
+    if (scope->pushed)
+        (void)bounce_persistence_test_root_pop();
+    bounce_test_env_release(scope);
+}
 
 static int verify_persistence_flow(void);
 static int verify_persistence_flow_body(void);
@@ -37375,6 +37509,106 @@ static long bounce_guard_read_store(const char *root, unsigned char **out)
 }
 
 /*
+ * PERSISTENCE REGRESSION -- the original defect was a verifier that repointed
+ * XDG_DATA_HOME while --save had already set BOUNCE_SAVE_DIR, so it kept reading
+ * a Record 3 another verifier had left in the player's directory. This drives
+ * the same shape in-process: a populated "caller" root, an empty private root,
+ * then a second private root, all through the scoped API. The cache, both
+ * variables and the explicit root must follow each scope and come back clean.
+ */
+static int verify_persistence_isolation(void)
+{
+    static const char template[] = "/tmp/bounce-piso-XXXXXX";
+    char caller_root[sizeof template];
+    char private_root[sizeof template];
+    char second_root[sizeof template];
+    char expected[1024];
+    const char *before_save_dir = getenv("BOUNCE_SAVE_DIR");
+    const char *before_xdg = getenv("XDG_DATA_HOME");
+    char saved_save_dir[1024];
+    char saved_xdg[1024];
+    bool had_save_dir = (before_save_dir != NULL);
+    bool had_xdg = (before_xdg != NULL);
+    BouncePersistenceRecord3 record;
+    bool present = true;
+    int depth_before = (int)bounce_test_scope_depth;
+    int bad = 0;
+
+    if (had_save_dir)
+        (void)snprintf(saved_save_dir, sizeof saved_save_dir, "%s", before_save_dir);
+    if (had_xdg)
+        (void)snprintf(saved_xdg, sizeof saved_xdg, "%s", before_xdg);
+
+    memcpy(caller_root, template, sizeof caller_root);
+    memcpy(private_root, template, sizeof private_root);
+    memcpy(second_root, template, sizeof second_root);
+    if (mkdtemp(caller_root) == NULL || mkdtemp(private_root) == NULL
+        || mkdtemp(second_root) == NULL)
+        return -1;
+
+    /* A. Populate the root the caller supplied. */
+    if (bounce_persistence_scope_enter(caller_root) != 0)
+        return -1;
+    memset(&record, 0, sizeof record);
+    record.b1 = BOUNCE_PERSISTENCE_RECORD3_B1_IN_LEVEL;
+    record.level = 2u;
+    {
+        const char *resolved = bounce_persistence_path();
+
+        if (bounce_persistence_save_record3(&record) != 0
+            || resolved == NULL
+            || snprintf(expected, sizeof expected, "%s/bounce/records.bin",
+                        caller_root) >= (int)sizeof expected
+            || strcmp(resolved, expected) != 0)
+            bad++;
+    }
+    bounce_persistence_scope_leave();
+
+    /* B/C/F. An empty, freshly isolated root must not inherit that record. */
+    if (bounce_persistence_scope_enter(private_root) != 0)
+        return -1;
+    if (bounce_persistence_load_record3(&record, &present) != 0 || present)
+        bad++;
+    if (bounce_persistence_path() == NULL
+        || snprintf(expected, sizeof expected, "%s/bounce/records.bin",
+                    private_root) >= (int)sizeof expected
+        || strcmp(bounce_persistence_path(), expected) != 0)
+        bad++;
+    bounce_persistence_scope_leave();
+
+    /* E/H. A second sequential scope must be just as empty. */
+    if (bounce_persistence_scope_enter(second_root) != 0)
+        return -1;
+    present = true;
+    if (bounce_persistence_load_record3(&record, &present) != 0 || present)
+        bad++;
+    bounce_persistence_scope_leave();
+
+    /* D. Both variables and the cache are back exactly where they were. */
+    if (had_save_dir) {
+        if (getenv("BOUNCE_SAVE_DIR") == NULL
+            || strcmp(getenv("BOUNCE_SAVE_DIR"), saved_save_dir) != 0)
+            bad++;
+    } else if (getenv("BOUNCE_SAVE_DIR") != NULL) {
+        bad++;
+    }
+    if (had_xdg) {
+        if (getenv("XDG_DATA_HOME") == NULL
+            || strcmp(getenv("XDG_DATA_HOME"), saved_xdg) != 0)
+            bad++;
+    } else if (getenv("XDG_DATA_HOME") != NULL) {
+        bad++;
+    }
+    if ((int)bounce_test_scope_depth != depth_before)
+        bad++;
+
+    if (bad == 0)
+        printf("PERSIST-ISOLATION caller_root=private empty=yes sequential=yes"
+               " cache_follows_scope=yes env_restored=yes PASS\n");
+    return bad == 0 ? 0 : -1;
+}
+
+/*
  * =============================================================================
  * STEP PERSIST-ISOLATE -- verify_check_never_touches_the_real_store()
  *
@@ -37414,8 +37648,6 @@ static int verify_check_never_touches_the_real_store(void)
     static const char template[] = "/tmp/bounce-guard-XXXXXX";
     char caller_root[sizeof template];
     char inner_root[sizeof template];
-    char saved[1024];
-    int saved_ok;
     BouncePersistenceRecords primed;
     BouncePersistenceRecord3 snapshot;
     unsigned char *before = NULL;
@@ -37437,12 +37669,11 @@ static int verify_check_never_touches_the_real_store(void)
         return -1;
     }
 
-    saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-    if (saved_ok)
-        (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-
-    /* Prime the stand-in through the real API, under its own root. */
-    (void)setenv("XDG_DATA_HOME", caller_root, 1);
+    /* Prime the stand-in through the real API, under its own explicit root. */
+    if (bounce_persistence_scope_enter(caller_root) != 0) {
+        fprintf(stderr, "store guard: could not isolate the stand-in store\n");
+        return -1;
+    }
     memset(&primed, 0, sizeof primed);
     primed.max_levels = 7;
     primed.high_score = 12345;
@@ -37454,29 +37685,28 @@ static int verify_check_never_touches_the_real_store(void)
     if (bounce_persistence_save(&primed) != 0
         || bounce_persistence_save_record3(&snapshot) != 0) {
         fprintf(stderr, "store guard: could not prime the stand-in store\n");
-        if (saved_ok)
-            (void)setenv("XDG_DATA_HOME", saved, 1);
-        else
-            (void)unsetenv("XDG_DATA_HOME");
+        bounce_persistence_scope_leave();
         return -1;
     }
     before_len = bounce_guard_read_store(caller_root, &before);
     if (before_len <= 0 || before == NULL) {
         fprintf(stderr, "store guard: could not read the stand-in store\n");
         free(before);
-        if (saved_ok)
-            (void)setenv("XDG_DATA_HOME", saved, 1);
-        else
-            (void)unsetenv("XDG_DATA_HOME");
+        bounce_persistence_scope_leave();
         return -1;
     }
+    bounce_persistence_scope_leave();
 
-    /* Point the suite somewhere else, exactly as main() now does for --check. */
-    (void)setenv("XDG_DATA_HOME", inner_root, 1);
+    /* Point the suite somewhere else, exactly as main() does for --check. */
+    if (bounce_persistence_scope_enter(inner_root) != 0) {
+        fprintf(stderr, "store guard: could not isolate the suite store\n");
+        bounce_persistence_scope_leave();
+        return -1;
+    }
     slice_ran = verify_persistence_flow() == 0;
+    bounce_persistence_scope_leave();
 
-    /* Back to the stand-in, and read it again. */
-    (void)setenv("XDG_DATA_HOME", caller_root, 1);
+    /* Back to the run-wide root; the stand-in file itself never moved. */
     after_len = bounce_guard_read_store(caller_root, &after);
     if (after_len != before_len) {
         differ = true;
@@ -37490,11 +37720,6 @@ static int verify_check_never_touches_the_real_store(void)
     }
     free(before);
     free(after);
-
-    if (saved_ok)
-        (void)setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void)unsetenv("XDG_DATA_HOME");
 
     /*
      * THE RUN-WIDE LAYER, WHICH THE BYTE COMPARISON CANNOT SEE.
@@ -37510,29 +37735,31 @@ static int verify_check_never_touches_the_real_store(void)
      * whole claim, and it is why the original is captured at process start.
      */
     {
-        const char *current = getenv("XDG_DATA_HOME");
-        const char *original = bounce_check_original_xdg;
+        const char *current_root = bounce_persistence_test_root();
+        const char *current_xdg = getenv("XDG_DATA_HOME");
+        const char *current_save_dir = getenv("BOUNCE_SAVE_DIR");
 
         /*
-         * `original == NULL` IS LEGITIMATE: most callers have no XDG_DATA_HOME at all,
-         * and the private root is then the only value there ever was. An earlier version
-         * treated a missing original as a failure and rejected every run on a machine
-         * that had not set the variable -- which is the common case, and it failed on
-         * correct code.
-         *
-         * So the claim is the two things that are actually true either way: the variable
-         * is set while the suite runs, and it is not the value the caller supplied.
+         * The run-wide layer is asserted where the byte comparison cannot see
+         * it: while the suite runs, the explicit root and BOTH variables must
+         * name main()'s private root, even when the caller passed --save=DIR.
          */
-        if (current == NULL) {
+        if (current_root == NULL
+            || strcmp(current_root, bounce_check_private_root) != 0
+            || current_xdg == NULL
+            || strcmp(current_xdg, bounce_check_private_root) != 0
+            || current_save_dir == NULL
+            || strcmp(current_save_dir, bounce_check_private_root) != 0) {
             fprintf(stderr,
-                    "store guard: the self-test runs with XDG_DATA_HOME unset, so a"
-                    " verifier with no private root of its own would write to the"
-                    " default location\n");
+                    "store guard: the self-test is not using its private persistence"
+                    " root (root=%s xdg=%s save=%s)\n",
+                    current_root ? current_root : "(unset)",
+                    current_xdg ? current_xdg : "(unset)",
+                    current_save_dir ? current_save_dir : "(unset)");
             bad++;
-        } else if (original != NULL && strcmp(current, original) == 0) {
-            fprintf(stderr,
-                    "store guard: --check is still using the caller's store (%s)\n",
-                    current);
+        }
+        if (bounce_test_scope_depth != 1u) {
+            fprintf(stderr, "store guard: a verifier left a persistence scope open\n");
             bad++;
         }
     }
@@ -37561,10 +37788,6 @@ static int verify_persistence_flow(void)
 {
     static const char template[] = "/tmp/bounce-pflow-XXXXXX";
     char root[sizeof template];
-    /* persistence.h keeps BOUNCE_PERSISTENCE_PATH_MAX private to its own
-     * translation unit, so the saved value is copied into a local buffer. */
-    char saved[1024];
-    int saved_ok;
     int result;
 
     memcpy(root, template, sizeof template);
@@ -37572,20 +37795,14 @@ static int verify_persistence_flow(void)
         fprintf(stderr, "persistence flow: could not create a private store root\n");
         return -1;
     }
-    saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-    if (saved_ok)
-        (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-    if (setenv("XDG_DATA_HOME", root, 1) != 0) {
+    if (bounce_persistence_scope_enter(root) != 0) {
         fprintf(stderr, "persistence flow: could not publish the private store root\n");
         return -1;
     }
 
     result = verify_persistence_flow_body();
 
-    if (saved_ok)
-        (void)setenv("XDG_DATA_HOME", saved, 1);
-    else
-        (void)unsetenv("XDG_DATA_HOME");
+    bounce_persistence_scope_leave();
     /*
      * The root is left in place, as every other verifier's is: the store wrote a
      * bounce/ subdirectory under it, so rmdir would fail with ENOTEMPTY, and reaching
@@ -38301,11 +38518,13 @@ static int verify_save_directory_precedence(void)
     char xdg_root[sizeof template];
     char override_root[sizeof template];
     char saved[1024];
+    char saved_save[1024];
     char marker_a[1024];
     char marker_b[1024];
     char command[1200];
     char self[1024];
     int saved_ok;
+    int saved_save_ok;
     int rc;
     int bad = 0;
 
@@ -38329,6 +38548,10 @@ static int verify_save_directory_precedence(void)
     saved_ok = (getenv("XDG_DATA_HOME") != NULL);
     if (saved_ok)
         (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
+    saved_save_ok = (getenv("BOUNCE_SAVE_DIR") != NULL);
+    if (saved_save_ok)
+        (void)snprintf(saved_save, sizeof saved_save, "%s",
+                       getenv("BOUNCE_SAVE_DIR"));
     (void)unsetenv("BOUNCE_SAVE_DIR");
 
     /*
@@ -38360,6 +38583,8 @@ static int verify_save_directory_precedence(void)
             fprintf(stderr, "save-dir: could not resolve this program's path\n");
             if (saved_ok)
                 (void)setenv("XDG_DATA_HOME", saved, 1);
+            if (saved_save_ok)
+                (void)setenv("BOUNCE_SAVE_DIR", saved_save, 1);
             return -1;
         }
         self[n] = '\0';
@@ -38374,6 +38599,8 @@ static int verify_save_directory_precedence(void)
             >= (int)sizeof command) {
             if (saved_ok)
                 (void)setenv("XDG_DATA_HOME", saved, 1);
+            if (saved_save_ok)
+                (void)setenv("BOUNCE_SAVE_DIR", saved_save, 1);
             return -1;
         }
     }
@@ -38700,7 +38927,10 @@ static int verify_save_directory_precedence(void)
         (void)setenv("XDG_DATA_HOME", saved, 1);
     else
         (void)unsetenv("XDG_DATA_HOME");
-    (void)unsetenv("BOUNCE_SAVE_DIR");
+    if (saved_save_ok)
+        (void)setenv("BOUNCE_SAVE_DIR", saved_save, 1);
+    else
+        (void)unsetenv("BOUNCE_SAVE_DIR");
 
     if (bad == 0) {
         printf("SAVE-DIR override=%s beats_xdg=yes flag_beats_env=yes"
@@ -38766,8 +38996,6 @@ static int verify_save_and_continue_across_restart(void)
 {
     static const char template[] = "/tmp/bounce-saverestart-XXXXXX";
     char root[sizeof template];
-    char saved[1024];
-    int saved_ok;
     BouncePersistenceRecord3 first;
     BouncePersistenceRecord3 after;
     bool present = false;
@@ -38790,10 +39018,8 @@ static int verify_save_and_continue_across_restart(void)
             fprintf(stderr, "save-restart: could not create a private store\n");
             return -1;
         }
-        saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-        if (saved_ok)
-            (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-        (void)setenv("XDG_DATA_HOME", root, 1);
+        if (bounce_persistence_scope_enter(root) != 0)
+            return -1;
 
         /* ---- play ---- */
         if (drive_app_to_gameplay_entry_start_level(&app) != 0) {
@@ -39017,10 +39243,7 @@ static int verify_save_and_continue_across_restart(void)
         }
 
 leg_done:
-        if (saved_ok)
-            (void)setenv("XDG_DATA_HOME", saved, 1);
-        else
-            (void)unsetenv("XDG_DATA_HOME");
+        bounce_persistence_scope_leave();
     }
 
     if (bad == 0) {
@@ -39035,8 +39258,6 @@ static int bounce_shot_write_all(const char *dir)
 {
     static const char template[] = "/tmp/bounce-shots-XXXXXX";
     char root[sizeof template];
-    char saved[1024];
-    int saved_ok;
     BounceSurface *surface;
     BounceRenderer *renderer;
     /*
@@ -39060,11 +39281,8 @@ static int bounce_shot_write_all(const char *dir)
     /* The private-store discipline every other I/O path in this file follows. */
     memcpy(root, template, sizeof template);
     made_root = (mkdtemp(root) != NULL);
-    saved_ok = (getenv("XDG_DATA_HOME") != NULL);
-    if (saved_ok)
-        (void)snprintf(saved, sizeof saved, "%s", getenv("XDG_DATA_HOME"));
-    if (made_root)
-        (void)setenv("XDG_DATA_HOME", root, 1);
+    if (made_root && bounce_persistence_scope_enter(root) != 0)
+        made_root = 0;
 
     memset(&app, 0, sizeof app);
     surface = bounce_surface_create();
@@ -39352,10 +39570,8 @@ static int bounce_shot_write_all(const char *dir)
     app.visuals = NULL;
 
 restore:
-    if (made_root && saved_ok)
-        (void)setenv("XDG_DATA_HOME", saved, 1);
-    else if (made_root)
-        (void)unsetenv("XDG_DATA_HOME");
+    if (made_root)
+        bounce_persistence_scope_leave();
     /*
      * The private root is left behind, as every other one in this file is: the store
      * wrote a bounce/ subdirectory under it, so rmdir would fail with ENOTEMPTY, and
@@ -40214,6 +40430,8 @@ int main(int argc, char **argv)
     }
     free(bounce_check_original_xdg);
     bounce_check_original_xdg = NULL;
+    free(bounce_check_original_save_dir);
+    bounce_check_original_save_dir = NULL;
     if (original_xdg != NULL) {
         bounce_check_original_xdg = (char *)malloc(strlen(original_xdg) + 1u);
         if (bounce_check_original_xdg != NULL)
@@ -40260,6 +40478,26 @@ int main(int argc, char **argv)
         fprintf(stderr, "could not set the save directory to %s\n", save_dir);
         goto cleanup;
     }
+    /*
+     * Captured AFTER --save is applied: the suite may repoint this variable as
+     * often as it likes, but the game must come back to the caller's directory.
+     */
+    {
+        const char *save_value = getenv("BOUNCE_SAVE_DIR");
+
+        free(bounce_check_original_save_dir);
+        bounce_check_original_save_dir = NULL;
+        if (save_value != NULL) {
+            size_t length = strlen(save_value) + 1u;
+
+            bounce_check_original_save_dir = (char *)malloc(length);
+            if (bounce_check_original_save_dir == NULL) {
+                fprintf(stderr, "could not record the caller's save directory\n");
+                goto cleanup;
+            }
+            memcpy(bounce_check_original_save_dir, save_value, length);
+        }
+    }
 
     if (save_path_mode || save_plant_mode) {
         int probe_rc = save_plant_mode ? bounce_save_plant_probe()
@@ -40267,6 +40505,8 @@ int main(int argc, char **argv)
 
         free(bounce_check_original_xdg);
         bounce_check_original_xdg = NULL;
+        free(bounce_check_original_save_dir);
+        bounce_check_original_save_dir = NULL;
         return probe_rc == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
@@ -40275,6 +40515,8 @@ int main(int argc, char **argv)
 
         free(bounce_check_original_xdg);
         bounce_check_original_xdg = NULL;
+        free(bounce_check_original_save_dir);
+        bounce_check_original_save_dir = NULL;
         return shot_rc == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
@@ -40360,7 +40602,12 @@ int main(int argc, char **argv)
         }
         (void)snprintf(bounce_check_private_root,
                       sizeof bounce_check_private_root, "%s", root);
-        if (setenv("XDG_DATA_HOME", root, 1) != 0) {
+        /*
+         * The explicit scope outranks --save's BOUNCE_SAVE_DIR and invalidates
+         * the cached path. Setting XDG_DATA_HOME alone was the original bug:
+         * with --save=DIR the resolver kept using the player's directory.
+         */
+        if (bounce_persistence_scope_enter(root) != 0) {
             fprintf(stderr, "could not publish the private store root\n");
             goto cleanup;
         }
@@ -40610,6 +40857,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "instructions scroll verification failed\n");
         goto cleanup;
     }
+    if (verify_audio_settings_scroll() != 0) {
+        fprintf(stderr, "audio settings scroll verification failed\n");
+        goto cleanup;
+    }
     if (verify_script_glyph_coverage(app.visuals) != 0) {
         fprintf(stderr, "script glyph coverage verification failed\n");
         goto cleanup;
@@ -40786,6 +41037,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "save-and-continue-across-restart verification failed\n");
         goto cleanup;
     }
+    if (verify_persistence_isolation() != 0) {
+        fprintf(stderr, "persistence isolation verification failed\n");
+        goto cleanup;
+    }
     if (verify_check_never_touches_the_real_store() != 0) {
         fprintf(stderr, "self-test store isolation verification failed\n");
         goto cleanup;
@@ -40956,48 +41211,68 @@ int main(int argc, char **argv)
      * this far.
      */
     {
-        const char *restored;
+        const char *restored_xdg;
+        const char *restored_save_dir;
+        const char *restored_root;
+        int restore_bad = 0;
 
-        if (bounce_check_private_root[0] != '\0') {
-            if (bounce_check_original_xdg != NULL)
-                (void)setenv("XDG_DATA_HOME", bounce_check_original_xdg, 1);
-            else
-                (void)unsetenv("XDG_DATA_HOME");
-        }
+        if (bounce_check_private_root[0] != '\0')
+            bounce_persistence_scope_leave();
         /*
-         * AND THE RESTORE IS CHECKED FROM OUTSIDE THE BLOCK THAT PERFORMS IT, because
-         * silence here is the worst outcome available.
-         *
-         * If the restore is missing, nothing fails. The game starts against the temporary
-         * root, plays a whole session and exits having saved it -- so the player's real
-         * store is never written and their progress is silently discarded, with no error
-         * anywhere and every check still green. A negative control that deletes the
-         * restore was caught by nothing when the assertion lived inside the same block,
-         * because disabling the block disabled the assertion too. That is the whole
-         * reason this is a sibling and not a child: a check inside the code it checks is
-         * only as removable as the code.
-         *
-         * The value read back must be the caller's when the caller had one and absent when
-         * they did not. Anything else means the game is about to run somewhere the player
-         * cannot find, or that a session is about to be thrown away.
+         * CHECKED FROM OUTSIDE THE SCOPE THAT RESTORES IT. Both environment
+         * variables and the explicit persistence root must be back to the
+         * caller's values before the game opens its store; a missing restore
+         * would let a whole session vanish into the suite's temporary directory.
          */
-        restored = getenv("XDG_DATA_HOME");
+        restored_xdg = getenv("XDG_DATA_HOME");
+        restored_save_dir = getenv("BOUNCE_SAVE_DIR");
+        restored_root = bounce_persistence_test_root();
         if (bounce_check_original_xdg != NULL) {
-            if (restored == NULL || strcmp(restored, bounce_check_original_xdg) != 0) {
+            if (restored_xdg == NULL
+                || strcmp(restored_xdg, bounce_check_original_xdg) != 0) {
                 fprintf(stderr,
-                        "the player's store was not restored after the self-test:"
+                        "the player's XDG store was not restored after the self-test:"
                         " expected %s, found %s\n",
                         bounce_check_original_xdg,
-                        restored ? restored : "(unset)");
-                goto cleanup;
+                        restored_xdg ? restored_xdg : "(unset)");
+                restore_bad = 1;
             }
-        } else if (restored != NULL) {
+        } else if (restored_xdg != NULL) {
             fprintf(stderr,
-                    "the player's store was not restored after the self-test:"
+                    "the player's XDG store was not restored after the self-test:"
                     " expected unset, found %s\n",
-                    restored);
-            goto cleanup;
+                    restored_xdg);
+            restore_bad = 1;
         }
+        if (bounce_check_original_save_dir != NULL) {
+            if (restored_save_dir == NULL
+                || strcmp(restored_save_dir, bounce_check_original_save_dir) != 0) {
+                fprintf(stderr,
+                        "the player's --save directory was not restored after the self-test:"
+                        " expected %s, found %s\n",
+                        bounce_check_original_save_dir,
+                        restored_save_dir ? restored_save_dir : "(unset)");
+                restore_bad = 1;
+            }
+        } else if (restored_save_dir != NULL) {
+            fprintf(stderr,
+                    "the player's --save directory was not restored after the self-test:"
+                    " expected unset, found %s\n",
+                    restored_save_dir);
+            restore_bad = 1;
+        }
+        if (restored_root != NULL) {
+            fprintf(stderr,
+                    "the private persistence root survived the self-test: %s\n",
+                    restored_root);
+            restore_bad = 1;
+        }
+        if (bounce_test_scope_depth != 0u) {
+            fprintf(stderr, "a verifier left a persistence scope open\n");
+            restore_bad = 1;
+        }
+        if (restore_bad)
+            goto cleanup;
     }
 
     if (check_only
@@ -41200,6 +41475,27 @@ int main(int argc, char **argv)
         );
         exit_code = EXIT_SUCCESS;
         goto cleanup;
+    }
+
+    /*
+     * RC-17 -- ONE LIVE SESSION PER SAVE ROOT. Everything above this seam is a
+     * probe or the self-test and deliberately runs on a private store; the game
+     * is about to open the player's real store. Take the instance lock here,
+     * after the run-wide test scope has been restored, so two game processes
+     * cannot interleave read-modify-write transactions against the same save.
+     * A second instance is refused with a clear error instead of silently
+     * overwriting the first one's progress. The kernel releases the flock when
+     * this process exits, and cleanup unlocks explicitly on normal shutdown.
+     */
+    {
+        int lock_rc = bounce_persistence_instance_lock();
+
+        if (lock_rc != 0) {
+            fprintf(stderr, lock_rc == -2
+                ? "another Bounce instance is already using this save directory\n"
+                : "could not lock the Bounce save directory\n");
+            goto cleanup;
+        }
     }
 
     /*
@@ -41449,6 +41745,12 @@ int main(int argc, char **argv)
     exit_code = x11_context.failed == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 
 cleanup:
+    while (bounce_test_scope_depth != 0u)
+        bounce_persistence_scope_leave();
+    /* RC-17 -- release the session lock on every normal exit path. */
+    bounce_persistence_instance_unlock();
+    free(bounce_check_original_save_dir);
+    bounce_check_original_save_dir = NULL;
     if (camera_diagnostic_mode) {
         camera_diagnostic_finish(&camera_diagnostic);
         app.camera_diagnostic = NULL;

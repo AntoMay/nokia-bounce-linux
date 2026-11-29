@@ -69,13 +69,39 @@ cp "$WORK/icon-256.png" \
 cp "$WORK/icon-256.png" "$OUT/bounce-icon-256.png"
 
 # ---- 3. libraries -----------------------------------------------------------
-echo "libs: bundling"
+# The game links libpulse-simple.so.0 and libpulse.so.0 directly (the PulseAudio
+# compatibility backend is optional at RUNTIME, but its libraries are DT_NEEDED
+# and therefore required at LOAD time). Bundling only X11/png/ALSA left an
+# AppImage that exited 127 on a host without PulseAudio. Bundle the exact
+# dependency closure of those two libraries instead of copying all of /usr/lib:
+# libpulsecommon, dbus, sndfile and its codecs, systemd, asyncns, cap and the
+# X11-xcb bridge. libc, libm and the loader stay on the host by design.
+# libpulsecommon carries the server version in its SONAME, so discover it from
+# ldd rather than hard-coding a version that will rot on the next distro update.
+echo "libs: bundling runtime dependency closure"
+BIN="$REPO/native/app/bounce_vertical_slice"
+pulse_common=$(ldd "$BIN" | awk '$1 ~ /^libpulsecommon-.*\.so$/ {print $1; exit}')
+[ -n "$pulse_common" ] || {
+    echo "  missing PulseAudio compatibility library in ldd output" >&2
+    exit 1
+}
 for l in libX11.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6 \
-         libpng16.so.16 libasound.so.2 libz.so.1; do
-    p=$(ldd "$REPO/native/app/bounce_vertical_slice" | awk -v n="$l" '$1==n {print $3}')
+         libpng16.so.16 libasound.so.2 libz.so.1 \
+         libpulse-simple.so.0 libpulse.so.0 "$pulse_common" \
+         libdbus-1.so.3 libsndfile.so.1 libX11-xcb.so.1 libsystemd.so.0 \
+         libasyncns.so.0 libFLAC.so.14 libvorbis.so.0 libvorbisenc.so.2 \
+         libopus.so.0 libogg.so.0 libmpg123.so.0 libmp3lame.so.0 libcap.so.2; do
+    p=$(ldd "$BIN" | awk -v n="$l" '$1==n {print $3}')
     [ -n "$p" ] || { echo "  missing $l" >&2; exit 1; }
     cp -L "$p" "$APPDIR/usr/lib/"
 done
+# Fail the build here, not at a player's launch, if the closure is incomplete.
+unresolved=$(LD_LIBRARY_PATH="$APPDIR/usr/lib" ldd "$BIN" 2>/dev/null \
+             | grep 'not found' || true)
+[ -z "$unresolved" ] || {
+    echo "  unresolved bundled dependencies: $unresolved" >&2
+    exit 1
+}
 
 # ---- 4. desktop + metainfo + AppRun ----------------------------------------
 cat > "$APPDIR/AppRun" <<'APPEOF'
