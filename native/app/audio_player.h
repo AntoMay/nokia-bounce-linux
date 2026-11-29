@@ -73,6 +73,16 @@
 #define BOUNCE_AUDIO_HAVE_ALSA 0
 #endif
 
+/*
+ * Owner-authorized PipeWire path. It speaks to PipeWire's PulseAudio-compatible
+ * server through libpulse-simple, so the game lands in the SAME default sink as
+ * other desktop applications (and is visible to the sink monitor that SoundPush
+ * records). Like ALSA it is optional: at 0 the backend is simply unavailable.
+ */
+#ifndef BOUNCE_AUDIO_HAVE_PULSE
+#define BOUNCE_AUDIO_HAVE_PULSE 0
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -85,12 +95,15 @@ extern "C" {
  * to install no sink at all, leaving the game's existing no-op behaviour in
  * place. Silently substituting the Null backend would hide a real failure, so
  * AUTO never does it. NULL is available only when a caller asks for it by name,
- * for tests, headless hosts, and debugging.
+ * for tests, headless hosts, and debugging. PIPEWIRE is an explicit opt-in that
+ * routes through the desktop server's default sink; it is not a fallback from
+ * ALSA and ALSA is not a fallback from it.
  */
 typedef enum BounceAudioPlayerBackend {
-    BOUNCE_AUDIO_PLAYER_BACKEND_AUTO = 0, /* try ALSA; on failure, audio off */
-    BOUNCE_AUDIO_PLAYER_BACKEND_NULL = 1, /* explicit, for tests/headless */
-    BOUNCE_AUDIO_PLAYER_BACKEND_ALSA = 2  /* force ALSA, never fall back */
+    BOUNCE_AUDIO_PLAYER_BACKEND_AUTO = 0,     /* try ALSA; on failure, audio off */
+    BOUNCE_AUDIO_PLAYER_BACKEND_NULL = 1,     /* explicit, for tests/headless */
+    BOUNCE_AUDIO_PLAYER_BACKEND_ALSA = 2,     /* force ALSA, never fall back */
+    BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE = 3  /* explicit desktop sink route */
 } BounceAudioPlayerBackend;
 
 /*

@@ -111,9 +111,10 @@ The native player decodes the original `sounds/*.ott` events and writes PCM to
 the selected backend. The backend choice is explicit:
 
 ```
-./native/app/bounce_vertical_slice --audio-backend=auto    # ALSA; no fallback (default)
-./native/app/bounce_vertical_slice --audio-backend=alsa    # force ALSA
-./native/app/bounce_vertical_slice --audio-backend=null    # silent backend, no device
+./native/app/bounce_vertical_slice --audio-backend=auto      # ALSA; no fallback (default)
+./native/app/bounce_vertical_slice --audio-backend=alsa      # force ALSA
+./native/app/bounce_vertical_slice --audio-backend=null      # silent backend, no device
+./native/app/bounce_vertical_slice --audio-backend=pipewire  # desktop default sink
 ./native/app/bounce_vertical_slice --audio-device=plughw:1,0
 ```
 
@@ -130,6 +131,20 @@ wins verbatim. If no stream is found, ALSA's own `default` is used as before.
 `--audio-backend=null` never scans. Ranking is covered by
 `make -C native/app check-audio-device-recommend`, which uses a synthetic
 kernel tree and opens no device.
+
+**PipeWire / desktop routing.** `--audio-backend=pipewire` connects through
+`libpulse-simple` to PipeWire's PulseAudio-compatible server and plays into the
+session's **default sink** — the same one Brave uses. That is the route to pick
+when a desktop capture tool such as SoundPush records the sink monitor; direct
+ALSA output (`auto`/`alsa`) bypasses that monitor. With no `--audio-device` the
+backend uses the default sink; a named device is interpreted as a **Pulse sink
+name**, never as an ALSA `plughw:` name, so the vendor recommender is skipped for
+this backend. PipeWire is an explicit opt-in, not a fallback from a failed ALSA
+open, and a failed connection is reported rather than redirected. The build is
+optional: if `pkg-config libpulse-simple` is absent the game still builds and
+this backend reports unavailable. Cover: `make -C native/app
+check-audio-backend-pulse` (state machine only, no sample written); the routing
+itself is verified live with `pactl` while the game runs.
 
 `auto` and `alsa` fail audio init cleanly when the selected device cannot be
 opened; the game keeps running without sound. `null` is selected only when

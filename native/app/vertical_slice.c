@@ -82,6 +82,12 @@
  * still wins, so the older contract is preserved for every caller that names a
  * device. See audio_device_recommend.h for the evidence policy.
  *
+ * PIPEWIRE (owner follow-up). `--audio-backend=pipewire` is a separate explicit
+ * route: libpulse-simple connects to the desktop server's DEFAULT SINK, the same
+ * one Brave uses, so a sink monitor such as SoundPush hears the game. It is NOT
+ * a fallback from ALSA and no ALSA name is recommended for it. The old ALSA
+ * recommendation remains confined to auto/alsa.
+ *
  * PORTABILITY. The value is an opaque string handed to the backend and never
  * interpreted here, so "plughw:1,0" is ALSA's namespace and a future WASAPI
  * backend would interpret the same field as an endpoint identifier. No
@@ -34488,6 +34494,9 @@ static int parse_audio_backend_value(const char *value,
         *out_backend = BOUNCE_AUDIO_PLAYER_BACKEND_ALSA;
     } else if (strcmp(value, "null") == 0) {
         *out_backend = BOUNCE_AUDIO_PLAYER_BACKEND_NULL;
+    } else if (strcmp(value, "pipewire") == 0) {
+        /* Explicit desktop-sink route through libpulse-simple/PipeWire. */
+        *out_backend = BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE;
     } else {
         return -1;
     }
@@ -34500,7 +34509,8 @@ static int parse_audio_backend_value(const char *value,
  * The three inputs are deliberately kept separate from the scan so the exact
  * production decision can be asserted with fixture roots in --check:
  *   1. an explicitly named device is copied verbatim and wins over everything;
- *   2. the Null backend asks for no device and performs no scan at all;
+ *   2. Null asks for no device and PipeWire asks for the desktop default sink --
+ *      neither performs an ALSA scan;
  *   3. otherwise the kernel-facing recommend() ranks the playback streams and
  *      the winner is used as a RECOMMENDATION, not a forced fallback.
  *
@@ -34529,8 +34539,14 @@ static int app_resolve_audio_device(const char *explicit_device,
 
     if (explicit_device != NULL && explicit_device[0] != '\0') {
         chosen = explicit_device;
-    } else if (backend == BOUNCE_AUDIO_PLAYER_BACKEND_NULL) {
-        return 0; /* headless backend: no device, no scan */
+    } else if (backend == BOUNCE_AUDIO_PLAYER_BACKEND_NULL
+               || backend == BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE) {
+        /*
+         * Null is headless; PipeWire uses the Pulse/PipeWire default sink. An
+         * ALSA `plughw:` recommendation would be a foreign name in Pulse's
+         * namespace and must never leak into that backend.
+         */
+        return 0;
     } else {
         memset(&candidate, 0, sizeof candidate);
         candidate.vendor_id = -1;
@@ -34582,6 +34598,10 @@ static int verify_audio_backend_flag_value(void)
         || backend != BOUNCE_AUDIO_PLAYER_BACKEND_NULL) {
         ++bad;
     }
+    if (parse_audio_backend_value("pipewire", &backend) != 0
+        || backend != BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE) {
+        ++bad;
+    }
     for (i = 0u; i < sizeof invalid / sizeof invalid[0]; ++i) {
         if (parse_audio_backend_value(invalid[i], &backend) == 0) {
             ++bad;
@@ -34591,7 +34611,7 @@ static int verify_audio_backend_flag_value(void)
         || parse_audio_backend_value(NULL, &backend) == 0) {
         ++bad;
     }
-    (void)printf("AUDIO-BACKEND-FLAG auto/alsa/null accepted,"
+    (void)printf("AUDIO-BACKEND-FLAG auto/alsa/null/pipewire accepted,"
                  " strict_invalid=%zu %s\n",
                  sizeof invalid / sizeof invalid[0],
                  bad == 0 ? "PASS" : "FAIL");
@@ -34688,6 +34708,13 @@ static int verify_audio_device_recommendation(void)
         ++bad;
     }
 
+    /* PipeWire must not inherit an ALSA plughw: recommendation. */
+    rc = app_resolve_audio_device(NULL, BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE,
+                                  proc_root, sysfs_root, &name, &rec);
+    if (rc != 0 || name != NULL) {
+        ++bad;
+    }
+
     rc = app_resolve_audio_device(NULL, BOUNCE_AUDIO_PLAYER_BACKEND_ALSA,
                                   "/no/such/proc", sysfs_root, &name, &rec);
     if (rc != 0 || name != NULL) {
@@ -34723,10 +34750,10 @@ static int verify_audio_device_recommendation(void)
     (void)rmdir(root);
 
     printf("VENDOR-AUDIO-DEVICE auto_recommend=%s explicit_wins=%s"
-           " null_no_scan=%s no_candidate=%s %s\n",
+           " null_no_scan=%s pipewire_no_alsa_name=%s no_candidate=%s %s\n",
            bad == 0 ? "PASS" : "FAIL", bad == 0 ? "PASS" : "FAIL",
            bad == 0 ? "PASS" : "FAIL", bad == 0 ? "PASS" : "FAIL",
-           bad == 0 ? "PASS" : "FAIL");
+           bad == 0 ? "PASS" : "FAIL", bad == 0 ? "PASS" : "FAIL");
     return bad == 0 ? 0 : -1;
 }
 
@@ -34745,9 +34772,10 @@ static void print_usage(const char *program)
         "           default or plughw:1,0; an explicit name is never replaced.\n"
         "           Omit it to accept the kernel-based vendor recommendation,\n"
         "           or ALSA's own default if no playback stream is found.)\n"
-        "       %s [--audio-backend=auto|alsa|null]  (explicit backend choice;\n"
-        "           auto keeps ALSA with no fallback, null is the silent backend\n"
-        "           for headless runs. Null never scans for a device.)\n"
+        "       %s [--audio-backend=auto|alsa|null|pipewire]  (explicit choice;\n"
+        "           auto keeps ALSA with no fallback, null is silent/headless,\n"
+        "           pipewire routes through the desktop server's default sink.\n"
+        "           Null and PipeWire never scan for an ALSA device.)\n"
         "       %s   (with NBB_DEBUG=0|1|2|3 for the terminal debug tracker)\n"
         "       %s --save-path   (print the store's resolved path; writes a probe\n"
         "                            record ONLY if no store is there yet, so an\n"
@@ -40275,6 +40303,15 @@ int main(int argc, char **argv)
         } else {
             fprintf(stderr, "audio: vendor recommendation %s (%s)\n",
                     recommended_audio_device, audio_device_rec.label);
+        }
+    }
+    if (!check_only
+        && audio_backend == BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE) {
+        if (recommended_audio_device != NULL) {
+            fprintf(stderr, "audio: PipeWire route -> sink %s\n",
+                    recommended_audio_device);
+        } else {
+            fprintf(stderr, "audio: PipeWire route -> default sink\n");
         }
     }
 

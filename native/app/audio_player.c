@@ -40,6 +40,9 @@
 #if BOUNCE_AUDIO_HAVE_ALSA
 #include "audio_backend_alsa.h"
 #endif
+#if BOUNCE_AUDIO_HAVE_PULSE
+#include "audio_backend_pulse.h"
+#endif
 
 /* One ring entry. Its PCM buffer is owned for the player's whole life. */
 typedef struct BounceAudioSlot {
@@ -66,6 +69,9 @@ struct BounceAudioPlayer {
     BounceAudioNullState *null_state; /* owned, NULL unless Null */
 #if BOUNCE_AUDIO_HAVE_ALSA
     BounceAudioAlsaState *alsa_state; /* owned, NULL unless ALSA */
+#endif
+#if BOUNCE_AUDIO_HAVE_PULSE
+    BounceAudioPulseState *pulse_state; /* owned, NULL unless PipeWire */
 #endif
     char backend_name[16];
 
@@ -170,6 +176,37 @@ static int bounce_audio_player_open_backend(BounceAudioPlayer *player,
 #endif
     }
 
+    /*
+     * PipeWire is an explicit opt-in, never a fallback from ALSA. When the
+     * library is absent the request is reported unavailable exactly like a
+     * missing ALSA device, not silently rerouted.
+     */
+    if (player->requested == BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE) {
+#if BOUNCE_AUDIO_HAVE_PULSE
+        player->pulse_state = (BounceAudioPulseState *)calloc(
+            1u, sizeof(*player->pulse_state));
+        if (player->pulse_state == NULL) {
+            return 0;
+        }
+        if (bounce_audio_backend_pulse_init(&player->backend,
+                                            player->pulse_state,
+                                            device_name)
+            != BOUNCE_AUDIO_BACKEND_OK) {
+            return 0; /* Teardown owns and frees the state. */
+        }
+        if (player->backend.open(&player->backend, &player->format, device_name)
+            != BOUNCE_AUDIO_BACKEND_OK) {
+            return 0; /* Reported, never worked around. */
+        }
+        (void)snprintf(player->backend_name, sizeof(player->backend_name),
+                       "pipewire");
+        return 1;
+#else
+        (void)device_name;
+        return 0;
+#endif
+    }
+
     if (player->requested != BOUNCE_AUDIO_PLAYER_BACKEND_NULL) {
         /* Only an explicit NULL request may produce the Null backend. */
         return 0;
@@ -215,6 +252,10 @@ static void bounce_audio_player_close_backend(BounceAudioPlayer *player)
 #if BOUNCE_AUDIO_HAVE_ALSA
     free(player->alsa_state);
     player->alsa_state = NULL;
+#endif
+#if BOUNCE_AUDIO_HAVE_PULSE
+    free(player->pulse_state);
+    player->pulse_state = NULL;
 #endif
 }
 

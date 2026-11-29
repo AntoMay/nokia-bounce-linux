@@ -41,6 +41,20 @@ GAME_AUDIO_LIBS :=
 GAME_AUDIO_SOURCES :=
 endif
 
+# Owner-authorized PipeWire route: libpulse-simple speaks to PipeWire's
+# PulseAudio-compatible server, so the game reaches the same default sink as
+# Brave and is captured by SoundPush's sink monitor. Optional like ALSA: when
+# pkg-config cannot find it the game still builds and the explicit PipeWire
+# backend simply reports unavailable, with no ALSA/Null substitution.
+PULSE_CFLAGS := $(shell $(PKG_CONFIG) --cflags libpulse-simple 2>/dev/null)
+PULSE_LIBS := $(shell $(PKG_CONFIG) --libs libpulse-simple 2>/dev/null)
+HAVE_PULSE := $(shell $(PKG_CONFIG) --exists libpulse-simple 2>/dev/null && echo 1 || echo 0)
+ifeq ($(HAVE_PULSE),1)
+GAME_AUDIO_CFLAGS += $(PULSE_CFLAGS) -DBOUNCE_AUDIO_HAVE_PULSE=1
+GAME_AUDIO_LIBS += $(PULSE_LIBS)
+GAME_AUDIO_SOURCES += audio_backend_pulse.c
+endif
+
 SOURCES = \
 	vertical_slice.c \
 	app_flow.c \
@@ -92,8 +106,8 @@ SOURCES = \
 HEADERS := $(wildcard *.h ../level/*.h ../renderer/*.h ../assets/*.h)
 
 .PHONY: all check check-rtpl check-audio-event check-audio-synth \
-        check-audio-backend check-audio-backend-alsa check-audio-player \
-        check-audio-player-alsa check-audio-lifecycle \
+        check-audio-backend check-audio-backend-alsa check-audio-backend-pulse \
+        check-audio-player check-audio-player-alsa check-audio-lifecycle \
         check-audio-runtime check-audio-device-config \
         check-audio-device-recommend assets run clean
 
@@ -164,6 +178,15 @@ audio_backend_alsa_check: audio_backend_alsa_check.c audio_backend.c audio_backe
 
 check-audio-backend-alsa: audio_backend_alsa_check
 	./audio_backend_alsa_check
+
+# PipeWire backend self-test. Links libpulse-simple but writes no sample: the
+# state machine is asserted locally and server availability is only reported.
+audio_backend_pulse_check: audio_backend_pulse_check.c audio_backend.c audio_backend.h \
+			audio_backend_pulse.c audio_backend_pulse.h
+	$(CC) $(CPPFLAGS) $(PULSE_CFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ audio_backend_pulse_check.c audio_backend.c audio_backend_pulse.c $(PULSE_LIBS) $(LDLIBS)
+
+check-audio-backend-pulse: audio_backend_pulse_check
+	./audio_backend_pulse_check
 
 # STEP 14B-34-D audio integration self-test. It links the player, Layer B, the
 # renderer, the Layer A decoder, the portable backend, the Null backend and
@@ -255,6 +278,7 @@ run: bounce_vertical_slice
 
 clean:
 	rm -f bounce_vertical_slice rtpl_decoder_check audio_event_check audio_synth_check \
-	      audio_backend_check audio_backend_alsa_check audio_player_check \
-	      audio_player_alsa_check audio_lifecycle_check audio_runtime_check \
-	      audio_device_config_check audio_device_recommend_check
+	      audio_backend_check audio_backend_alsa_check audio_backend_pulse_check \
+	      audio_player_check audio_player_alsa_check audio_lifecycle_check \
+	      audio_runtime_check audio_device_config_check \
+	      audio_device_recommend_check

@@ -195,3 +195,16 @@ cover the policy (`check-audio-device-recommend`, synthetic proc/sysfs) and the
 production decision (`VENDOR-AUDIO-DEVICE`, inside `--check` with a fixture where
 HDMI has the lower card number). No source in `src/main/java/` or `reverse/` is
 implied: this is a Linux convenience, not a recovered Java rule.
+
+### Owner follow-up: PipeWire routing
+
+Diagnosis of "no sound" on this host: the game wrote PCM to ALSA `plughw:2,0`,
+but Brave plays into PipeWire sink `#59` (`...hdmi-stereo`) and SoundPush records
+`#59.monitor`. Direct ALSA output never reaches that monitor. The owner chose a
+PipeWire backend over changing the mixer or adding a loopback. New optional
+`audio_backend_pulse.{h,c}` uses `libpulse-simple` against the Pulse-compatible
+PipeWire server, selected by `--audio-backend=pipewire`; no ALSA name is supplied
+to it, no fallback or Null downgrade exists, and a build without the library
+reports the backend unavailable. `check-audio-backend-pulse` covers construction
+and error edges without writing a sample. This is an owner-authorized dependency
+addition, not a Java-parity claim.
