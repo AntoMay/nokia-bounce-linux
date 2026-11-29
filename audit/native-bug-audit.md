@@ -99,9 +99,15 @@ Fix: add `case BOUNCE_INPUT_SOURCE_KP_CONFIRM: return BOUNCE_UI_INPUT_SELECT;`.
 
 ## LOW
 
-- **L1 — WM close message can be spoofed** (`vertical_slice.c:30072-30073`):
-  only `data.l[0]` is checked; no `message_type == WM_PROTOCOLS` validation.
-  Any X client can force a save+quit. Store and require the WM_PROTOCOLS atom.
+- **L1 — WM close message can be spoofed (RESOLVED)**: only `data.l[0]` was
+  checked, so any X client could send a one-field `ClientMessage` and force the
+  `destroyApp`-equivalent save+quit. `x11_create()` now interns `WM_PROTOCOLS`
+  into `wm_protocols_atom`, and `x11_dispatch_event()` requires both that
+  `message_type` and `data.l[0] == WM_DELETE_WINDOW` before committing. The
+  `X11-DISPATCH` verifier plants distinct non-zero fixture atoms and adds a
+  `spoof_ignored` case: same atom in `data.l[0]`, wrong `message_type`, no store
+  write and no exit. A mutation that restores the old one-field gate makes
+  `--check` fail (`spoof_ignored=no`, `store=7 running=0`).
 - **L2 — Leak on failed level verification** (`asset_inventory.c:386-389`):
   dimension mismatch `goto done` skips `bounce_runtime_level_tiles_destroy()`.
   Check-only, per bad entry.

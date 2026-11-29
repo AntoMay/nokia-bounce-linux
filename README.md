@@ -196,6 +196,11 @@ nothing and only prints. Running it therefore cannot cost you your save.
 it to plant a store containing a live session so it can prove the point above,
 and it will overwrite whatever is at the resolved path.
 
+The window-close save is only accepted as a real `WM_DELETE_WINDOW` request:
+the X11 dispatcher requires both `message_type == WM_PROTOCOLS` and
+`data.l[0] == WM_DELETE_WINDOW`, so an unrelated X client cannot forge the
+save-and-quit edge with a one-field `ClientMessage`.
+
 ```
 ./native/app/bounce_vertical_slice --save-path
 ./native/app/bounce_vertical_slice --save=/tmp/b --save-path

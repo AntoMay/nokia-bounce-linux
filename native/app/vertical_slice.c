@@ -275,6 +275,9 @@ typedef struct X11PresentationContext {
     Window window;
     GC graphics_context;
     Atom delete_window_atom;
+    /* L1 -- the message_type of a genuine WM close, checked alongside the atom
+     * above so an unrelated client cannot forge the save-and-quit edge. */
+    Atom wm_protocols_atom;
     RenderTrace *render_trace;
     int running;
     int failed;
@@ -15914,6 +15917,17 @@ static int x11_create(X11PresentationContext *context)
         "WM_DELETE_WINDOW",
         False
     );
+    /*
+     * L1 -- the WM sends ClientMessage with message_type == WM_PROTOCOLS and
+     * data.l[0] == WM_DELETE_WINDOW. The dispatcher must check BOTH: checking
+     * only data.l[0] let any X client force the destroyApp-equivalent save and
+     * quit by sending a one-field ClientMessage of its own.
+     */
+    context->wm_protocols_atom = XInternAtom(
+        context->display,
+        "WM_PROTOCOLS",
+        False
+    );
     XSetWMProtocols(
         context->display,
         context->window,
@@ -30318,7 +30332,10 @@ static int x11_dispatch_event(
                 }
             }
         } else if (event->type == ClientMessage) {
-            if ((Atom)event->xclient.data.l[0] == context->delete_window_atom) {
+            /* L1 -- a forged ClientMessage is not a window close. */
+            if (event->xclient.message_type == context->wm_protocols_atom
+                && (Atom)event->xclient.data.l[0]
+                    == context->delete_window_atom) {
                 /*
                  * THE WINDOW-CLOSE EDGE IS destroyApp, SO IT MUST COMMIT.
                  *
@@ -30693,14 +30710,17 @@ static int dispatch_fixture_gameplay(BounceApp *app)
 
 /*
  * `display` stays NULL on purpose: that is what makes the dispatcher reachable at
- * all, and nothing on the KeyPress path may touch it. `window` and
- * `delete_window_atom` are left zero because no case here is a MapNotify or a
- * ClientMessage, and the MapNotify branch is the one place that needs a server.
+ * all, and nothing on the KeyPress path may touch it. `window` stays zero; only
+ * the two atoms are planted. They are deliberately distinct and non-zero so a
+ * close test must set message_type as well as data.l[0] -- with both zero the
+ * L1 gate would pass vacuously.
  */
 static void dispatch_fixture_context(X11PresentationContext *context)
 {
     memset(context, 0, sizeof *context);
     context->running = 1;
+    context->delete_window_atom = (Atom)11;
+    context->wm_protocols_atom = (Atom)12;
 }
 
 static int verify_x11_dispatch_event(void)
@@ -30721,6 +30741,7 @@ static int verify_x11_dispatch_event(void)
     bool theme_other_key_ok;
     bool profile_written_ok;
     bool close_stops_ok;
+    bool spoof_ignored_ok;
     int32_t stored = -1;
     int bad = 0;
 
@@ -30924,7 +30945,9 @@ static int verify_x11_dispatch_event(void)
      *
      * The negative control for "every ClientMessage commits" is the existing
      * theme_other_key case above: a different event type on the same app changes
-     * nothing, so the commit is attributable to this branch.
+     * nothing, so the commit is attributable to this branch. L1 adds a closer
+     * one below: the same ClientMessage with a forged message_type must be
+     * ignored entirely, so the gate is not just the data.l[0] atom.
      */
     if (bounce_persistence_save_theme_index(3) != 0)
         goto failure;
@@ -30938,6 +30961,7 @@ static int verify_x11_dispatch_event(void)
     memset(&event, 0, sizeof event);
     event.type = ClientMessage;
     event.xclient.display = context.display;
+    event.xclient.message_type = context.wm_protocols_atom;
     event.xclient.data.l[0] = (long) context.delete_window_atom;
     if (x11_dispatch_event(&context, &app, &event, 0) != 0) {
         bounce_game_shutdown(&app);
@@ -30961,6 +30985,45 @@ static int verify_x11_dispatch_event(void)
     close_stops_ok = (context.running == 0);
     bounce_game_shutdown(&app);
 
+    /*
+     * (v) L1 -- a forged close is not a close.
+     *
+     * Same app, same primed profile (3), same live flow (7), same data.l[0]
+     * atom, and even a running context -- but message_type is a DIFFERENT atom,
+     * as it would be if another X client sent the event. Both halves of the
+     * edge are required: no profile write, no exit. A gate that checks only
+     * data.l[0] passes this event and fails here.
+     */
+    if (bounce_persistence_save_theme_index(3) != 0)
+        goto failure;
+    if (dispatch_fixture_gameplay(&app) != 0)
+        goto failure;
+    if (bounce_app_flow_restore_persisted_theme(&app.flow, 7) != 0) {
+        bounce_game_shutdown(&app);
+        goto failure;
+    }
+    dispatch_fixture_context(&context);
+    memset(&event, 0, sizeof event);
+    event.type = ClientMessage;
+    event.xclient.display = context.display;
+    event.xclient.message_type = (Atom)(context.wm_protocols_atom + 1);
+    event.xclient.data.l[0] = (long) context.delete_window_atom;
+    if (x11_dispatch_event(&context, &app, &event, 0) != 0) {
+        bounce_game_shutdown(&app);
+        goto failure;
+    }
+    stored = -1;
+    if (bounce_persistence_load_theme_index(&stored) != 0 || stored != 3
+        || context.running == 0) {
+        fprintf(stderr,
+                "dispatch: forged ClientMessage was treated as a close"
+                " store=%ld running=%d\n",
+                (long)stored, context.running);
+        ++bad;
+    }
+    spoof_ignored_ok = (stored == 3 && context.running != 0);
+    bounce_game_shutdown(&app);
+
     if (saved_ok)
         (void)setenv("XDG_DATA_HOME", saved, 1);
     else
@@ -30969,8 +31032,8 @@ static int verify_x11_dispatch_event(void)
     printf("X11-DISPATCH d21_armed=%s d21_no_af=%s d21_wrong_state=%s"
            " d19_cleared=%s d19_other_key=%s"
            " theme_written=%s theme_other_key=%s"
-           " close_written=%s close_stops=%s"
-           " expected=yes yes yes yes yes yes yes yes yes %s\n",
+           " close_written=%s close_stops=%s spoof_ignored=%s"
+           " expected=yes yes yes yes yes yes yes yes yes yes %s\n",
            d21_armed_ok ? "yes" : "no",
            d21_no_af_ok ? "yes" : "no",
            d21_wrong_state_ok ? "yes" : "no",
@@ -30980,6 +31043,7 @@ static int verify_x11_dispatch_event(void)
            theme_other_key_ok ? "yes" : "no",
            profile_written_ok ? "yes" : "no",
            close_stops_ok ? "yes" : "no",
+           spoof_ignored_ok ? "yes" : "no",
            bad == 0 ? "PASS" : "FAIL");
     return bad == 0 ? 0 : -1;
 
@@ -38002,7 +38066,9 @@ static int verify_save_and_continue_across_restart(void)
         if (exit_leg == 0u) {
             memset(&event, 0, sizeof event);
             event.type = ClientMessage;
-            event.xclient.data.l[0] = 0;
+            event.xclient.display = context.display;
+            event.xclient.message_type = context.wm_protocols_atom;
+            event.xclient.data.l[0] = (long) context.delete_window_atom;
             event.xclient.data.l[1] = 0;
             event.xany.serial = 1u;
             (void)x11_dispatch_event(&context, &app, &event, 0);
