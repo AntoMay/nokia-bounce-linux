@@ -309,6 +309,7 @@ void bounce_audio_backend_alsa_reset(BounceAudioAlsaState *state)
 
 int bounce_audio_backend_alsa_device_available(const char *device_name)
 {
+    BounceAudioBackendFormat format;
     snd_pcm_t *pcm = NULL;
     const char *device;
     int err;
@@ -320,8 +321,23 @@ int bounce_audio_backend_alsa_device_available(const char *device_name)
     if (err < 0) {
         return 0;
     }
+
+    /*
+     * L9 -- an open handle alone does not prove the device can play what the
+     * renderer produces. Negotiate the same Target B S16_LE / 44100 Hz / mono
+     * format that init() uses, so a device that merely exists but cannot be
+     * configured is reported as unavailable. No frame is written, and the
+     * handle is closed before returning, so this probe still makes no sound.
+     */
+    bounce_audio_backend_default_format(&format);
+    err = snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE,
+                             SND_PCM_ACCESS_RW_INTERLEAVED,
+                             format.channels, format.sample_rate_hz, 0,
+                             BOUNCE_AUDIO_ALSA_DEFAULT_PERIOD_FRAMES * 4u);
+    if (err == 0)
+        err = snd_pcm_prepare(pcm);
     (void)snd_pcm_close(pcm);
-    return 1;
+    return err == 0 ? 1 : 0;
 }
 
 BounceAudioBackendStatus bounce_audio_backend_alsa_init(

@@ -306,11 +306,20 @@ static void test_overflow_policy(const char *resource_root)
            "a large burst is accepted without blocking the producer");
     expect(stats.events_dropped > 0ull,
            "sustained bursty input drops, rather than growing without limit");
-    expect(stats.events_enqueued
-               == stats.events_played + stats.events_dropped
-                  + (stats.events_enqueued - stats.events_played
-                     - stats.events_dropped),
-           "the ring never holds more than its capacity, so the queue is bounded");
+    /*
+     * L9 -- the old assertion restated x == y + (x - y) and passed for any
+     * stats values. Compare the pending count against the capacity constant
+     * from the production header instead: that is a real bound and would fail
+     * if the ring grew without limit. One extra slot is allowed: the worker
+     * decrements `count` when it pops a slot but increments `events_played`
+     * only after rendering it, so one popped-but-unplayed event may be
+     * in flight at the instant stats are sampled.
+     */
+    expect(stats.events_enqueued >= stats.events_played + stats.events_dropped
+               && stats.events_enqueued - stats.events_played
+                      - stats.events_dropped
+                      <= (unsigned long long)BOUNCE_AUDIO_PLAYER_QUEUE_CAPACITY + 1u,
+           "the ring holds at most its capacity plus one in-flight event");
 
     (void)bounce_audio_player_destroy(player);
 }

@@ -9814,6 +9814,25 @@ static int app_resume_restore_dyn_thorns(BounceApp *app)
  * place. None of them aborts the chain, because Java's own failure modes here are
  * exceptions that a native port must not convert into "the level will not load".
  */
+/*
+ * L8 -- a Record 3 decoder accepts the full int32 range for the saved world
+ * position. The settle walk in player.c adds a small offset to that position;
+ * with a crafted INT32_MAX/MIN that addition is signed overflow in C, while
+ * Java wraps. Clamp at the one restore seam instead: every coordinate a real
+ * level can contain is far inside this bound, so normal saves and Java parity
+ * are untouched and no UB can reach the walk.
+ */
+#define BOUNCE_RESUME_COORD_LIMIT 65536
+
+static int32_t app_resume_clamp_coordinate(int32_t value)
+{
+    if (value > (int32_t)BOUNCE_RESUME_COORD_LIMIT)
+        return (int32_t)BOUNCE_RESUME_COORD_LIMIT;
+    if (value < -(int32_t)BOUNCE_RESUME_COORD_LIMIT)
+        return -(int32_t)BOUNCE_RESUME_COORD_LIMIT;
+    return value;
+}
+
 static void app_resume_restore_payload(BounceApp *app)
 {
     const BouncePersistenceRecord3 *record = &app->resume_record3;
@@ -9840,8 +9859,8 @@ static void app_resume_restore_payload(BounceApp *app)
      * five saved scalars. TODO_unkX/TODO_unkY are the saved WORLD position, which
      * is what e.java:127 passes to new f(x, y, ...).
      */
-    app->player.TODO_unkX = record->unk_x;
-    app->player.TODO_unkY = record->unk_y;
+    app->player.TODO_unkX = app_resume_clamp_coordinate(record->unk_x);
+    app->player.TODO_unkY = app_resume_clamp_coordinate(record->unk_y);
     app->player.ballSize = record->ball_size;
     app->player.horizontal_velocity = record->aq_l;
     app->player.o = record->aq_o;
@@ -28647,13 +28666,17 @@ static bool x11_key_event_is_repeat_partner(
     if (candidate->xkey.keycode != keycode)
         return false;
     /*
-     * X sources document both: the auto-repeat release and its press carry
-     * the same serial, and equivalently the same timestamp. Either match is
-     * accepted, so the filter does not depend on which field a given server
-     * populates consistently.
+     * L6 -- SERIAL WINS WHEN BOTH SIDES HAVE ONE. The old `serial == || time ==`
+     * accepted any press with the same timestamp, so a genuine rapid
+     * double-tap inside one X11 millisecond tick was swallowed as a repeat.
+     * A repeat pair carries the same serial, and X servers populate that field;
+     * the timestamp is only a fallback for events whose serial was never set
+     * (0 on either side). This keeps the documented pair while making a
+     * different serial decisive.
      */
-    return candidate->xany.serial == serial
-        || candidate->xkey.time == time;
+    if (candidate->xany.serial != 0u && serial != 0u)
+        return candidate->xany.serial == serial;
+    return candidate->xkey.time == time;
 }
 
 /*
@@ -30586,17 +30609,43 @@ static int verify_x11_autorepeat_filter(void)
         failures++;
 
     /*
-     * Direct predicate assertions. A same-serial pair matches; a same-time pair
-     * matches; a differing keycode never matches; a KeyRelease is never a
-     * partner. These pin the exact-equality semantics with no threshold.
+     * L6 -- a real double-tap can land inside one millisecond tick. Distinct
+     * serials must keep both presses even when the timestamps are equal; the
+     * old OR predicate discarded the second one.
+     */
+    fill_key_event(&stream[0], KeyPress,   10u, 601u, 6000u);
+    fill_key_event(&stream[1], KeyRelease, 10u, 601u, 6000u);
+    fill_key_event(&stream[2], KeyPress,   10u, 602u, 6000u);
+    fill_key_event(&stream[3], KeyRelease, 10u, 603u, 6001u);
+    presses = count_accepted_presses(stream, 4);
+    printf("AUTOREPEAT FILTER case=E same-ms-double-tap accepted_presses=%d "
+           "expected=2 %s\n",
+        presses, presses == 2 ? "PASS" : "FAIL");
+    if (presses != 2)
+        failures++;
+
+    /*
+     * Direct predicate assertions. A same-serial pair matches even with a
+     * different time; a same-time pair with a DIFFERENT serial does NOT; a
+     * same-time pair with no serial on either side still matches (the fallback);
+     * a differing keycode never matches; a KeyRelease is never a partner.
      */
     fill_key_event(&stream[0], KeyPress, 10u, 500u, 5000u);
     if (!x11_key_event_is_repeat_partner(10u, 500u, 4999u, &stream[0])) {
         fprintf(stderr, "same serial must match\n");
         failures++;
     }
-    if (!x11_key_event_is_repeat_partner(10u, 499u, 5000u, &stream[0])) {
-        fprintf(stderr, "same time must match\n");
+    if (x11_key_event_is_repeat_partner(10u, 499u, 5000u, &stream[0])) {
+        fprintf(stderr, "L6: same time with a different serial must NOT match\n");
+        failures++;
+    }
+    fill_key_event(&stream[4], KeyPress, 10u, 0u, 5000u);
+    if (!x11_key_event_is_repeat_partner(10u, 0u, 5000u, &stream[4])) {
+        fprintf(stderr, "same time with no serial must match\n");
+        failures++;
+    }
+    if (!x11_key_event_is_repeat_partner(10u, 500u, 5000u, &stream[4])) {
+        fprintf(stderr, "a missing candidate serial must use the time fallback\n");
         failures++;
     }
     if (x11_key_event_is_repeat_partner(11u, 500u, 5000u, &stream[0])) {
@@ -32923,6 +32972,49 @@ static int t9_press(
     *right = app->input.right;
     *held = app->input.held_sources;
     return 0;
+}
+
+/*
+ * L8 -- a crafted record must not install an unclamped world coordinate.
+ * The clamp is driven through the real restore payload function, on a real
+ * loaded fixture, so it is the production seam that is pinned -- not a restated
+ * copy of the clamp. The second leg proves ordinary values pass through.
+ */
+static int verify_resume_coordinate_clamp(void)
+{
+    BounceApp app;
+    int bad = 0;
+
+    if (dispatch_fixture_gameplay(&app) != 0)
+        return -1;
+
+    memset(&app.resume_record3, 0, sizeof app.resume_record3);
+    app.resume_record3.unk_x = INT32_MAX;
+    app.resume_record3.unk_y = INT32_MIN;
+    app_resume_restore_payload(&app);
+    if (app.player.TODO_unkX != (int32_t)BOUNCE_RESUME_COORD_LIMIT
+        || app.player.TODO_unkY != -(int32_t)BOUNCE_RESUME_COORD_LIMIT) {
+        fprintf(stderr,
+                "resume clamp: crafted extremes not clamped x=%ld y=%ld\n",
+                (long)app.player.TODO_unkX, (long)app.player.TODO_unkY);
+        bad++;
+    }
+
+    app.resume_record3.unk_x = 155;
+    app.resume_record3.unk_y = 242;
+    app_resume_restore_payload(&app);
+    if (app.player.TODO_unkX != 155 || app.player.TODO_unkY != 242) {
+        fprintf(stderr,
+                "resume clamp: normal values changed x=%ld y=%ld\n",
+                (long)app.player.TODO_unkX, (long)app.player.TODO_unkY);
+        bad++;
+    }
+
+    bounce_game_shutdown(&app);
+    printf("RESUME-CLAMP crafted=%s normal=%s expected=yes yes %s\n",
+           bad == 0 ? "yes" : "no", bad == 0 ? "yes" : "no",
+           bad == 0 ? "PASS" : "FAIL");
+    return bad == 0 ? 0 : -1;
 }
 
 static int verify_numeric_keypad(void)
@@ -39882,6 +39974,10 @@ int main(int argc, char **argv)
     }
     if (verify_numeric_keypad() != 0) {
         fprintf(stderr, "numeric keypad verification failed\n");
+        goto cleanup;
+    }
+    if (verify_resume_coordinate_clamp() != 0) {
+        fprintf(stderr, "resume coordinate clamp verification failed\n");
         goto cleanup;
     }
     if (verify_keypad_full_range() != 0) {

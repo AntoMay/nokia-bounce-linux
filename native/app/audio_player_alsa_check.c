@@ -99,13 +99,19 @@ int main(int argc, char **argv)
     player = make(resource_root, BOUNCE_AUDIO_PLAYER_BACKEND_ALSA, NULL);
     device_present = (player != NULL);
     if (player != NULL) {
-        /* A device exists: stop the sink, join the worker, and close. */
+        /*
+         * L9 -- a device exists: attach and tear it down, but emit NO event.
+         * The old POP emission rendered a real tone on a host with a working
+         * ALSA sink while the banner claimed "no sound is produced". Event
+         * delivery through the real Layer B entry point is covered by
+         * audio_player_check's Null-backend cases; this case is only about the
+         * ALSA create/attach/destroy lifecycle.
+         */
         (void)bounce_audio_player_attach_sink(player);
-        (void)bounce_audio_event_emit(BOUNCE_AUDIO_EVENT_POP);
         expect(strcmp(bounce_audio_player_backend_name(player), "alsa") == 0,
                "with a device present, the ALSA backend is selected");
         (void)bounce_audio_player_destroy(player);
-        expect(1, "create + attach + emit + destroy completed without a leak"
+        expect(1, "create + attach + destroy completed without a leak"
                   " or a crash");
     } else {
         expect(1,

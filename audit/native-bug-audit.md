@@ -121,13 +121,21 @@ Fix: add `case BOUNCE_INPUT_SOURCE_KP_CONFIRM: return BOUNCE_UI_INPUT_SELECT;`.
   is unconditional. C11 always defines `ATOMIC_INT_LOCK_FREE`; the old `#if`
   silently skipped the check when the macro was absent or zero, which is the
   case the assertion was meant to reject.
-- **L5 — Ignored pthread/clock errors** (`audio_player.c:240-273,299-312,
-  369-381,548-551,648-656,669-706`): a failed `clock_gettime()` leaves `now`
-  uninitialised, producing a bogus drain deadline; lock/cond/join failures are
-  silent. Check at least `clock_gettime()` and log the rest.
-- **L6 — Auto-repeat filter can swallow a real double-tap** (SUSPECTED,
-  `vertical_slice.c:28426-28443`): equal timestamps are treated as a repeat
-  pair even with different serials. Require serial equality when available.
+- **L5 — Ignored pthread/clock errors (RESOLVED)**: `clock_gettime()` was
+  already checked by the M2 deadline helper (a failed read turns DRAIN into
+  DISCARD instead of waiting on an uninitialised deadline). All pthread lock,
+  unlock, signal, broadcast, wait, timedwait, init, destroy, create and join
+  calls now go through `BOUNCE_PTHREAD`, which reports the operation and code
+  to stderr on failure and returns it to any caller that can recover. Normal
+  runs stay silent; a ThreadSanitizer `audio_player_check` exits 0 with empty
+  stderr.
+- **L6 — Auto-repeat filter can swallow a real double-tap (RESOLVED)**: the
+  predicate used `serial == || time ==`, so a genuine second press within one
+  X11 millisecond tick was discarded as a repeat. When both sides have a
+  non-zero serial the serial alone decides; the timestamp remains a fallback
+  only for events with no serial. `AUTOREPEAT FILTER case=E` drives a real
+  same-millisecond double-tap and expects two presses; a mutation restoring
+  the old OR predicate fails with `accepted_presses=1`.
 - **L7 — `q`/EXIT inconsistent on Settings/About/forms (RESOLVED)**: XK_q was
   an `else if` after the generic UI block, whose state list includes Settings,
   About and the form screens. Those screens consumed the EXIT input first and
@@ -139,24 +147,36 @@ Fix: add `case BOUNCE_INPUT_SOURCE_KP_CONFIRM: return BOUNCE_UI_INPUT_SELECT;`.
   entry points (`l7_settings_quit`, `l7_about_quit`) plus a non-quit negative
   control (`l7_other_key`); a mutation that restores the old state-dependent
   behaviour makes `--check` fail with both quit flags `no`.
-- **L8 — Suspected signed overflow from crafted resume coordinates** (SUSPECTED,
-  `vertical_slice.c:9758-9760` → `player.c:926-971`): Java wraps, C signed
-  overflow is UB. Clamp restored coordinates on load.
-- **L9 — Audio test weaknesses** (`audio_backend_alsa.c:310-325` opens a device
-  without negotiating format; `audio_player_alsa_check.c:103-105` emits POP
-  despite the "makes no sound" claim; `audio_player_check.c:309-313` is a
-  tautological bounded-FIFO assertion). Evidence quality, not gameplay.
-- **L10 — clang-tidy noise triaged**: 27 insecure-API warnings (`fprintf`,
-  `memset`, `snprintf`), 9 bounded multiplication warnings (record count ≤ 8),
-  and `locale.c:774` "garbage value" are false positives — `strncmp(..., "en", 2)`
-  implies `normalized[2]` is in bounds. No new production bug from static analysis.
+- **L8 — Signed overflow from crafted resume coordinates (RESOLVED)**: the
+  Record 3 decoder accepts the full int32 range, but the settle walk adds a
+  small offset to the restored world position, so a crafted INT32_MAX/MIN
+  coordinate was C signed overflow (Java wraps). `app_resume_restore_payload()`
+  now clamps both coordinates to ±65536, far outside any real level; ordinary
+  saves are unchanged. `RESUME-CLAMP` drives the production restore seam with
+  crafted extremes and a normal pair; a mutation removing the clamp fails with
+  `crafted=no`, `x=2147483647 y=-2147483648`.
+- **L9 — Audio test weaknesses (RESOLVED)**: the ALSA availability probe now
+  negotiates the same S16_LE / 44100 Hz / mono format as `init()` before
+  closing the handle, so "available" means "usable by the renderer"; the ALSA
+  lifecycle check no longer emits POP through a real sink while claiming no
+  sound (event delivery stays covered by the Null-backend cases); and the
+  bounded-FIFO assertion now compares pending events to the production
+  capacity constant (+1 for the worker's single in-flight slot) instead of
+  restating `x == y + (x - y)`. Evidence quality, not gameplay.
+- **L10 — clang-tidy noise triaged (CLOSED, no code change)**: 27 insecure-API
+  warnings (`fprintf`, `memset`, `snprintf`), 9 bounded multiplication warnings
+  (record count ≤ `BOUNCE_PERSISTENCE_RECORD3_MAX_TILE_DELTAS`) and the
+  `locale.c` "garbage value" warning are false positives. In particular
+  `strncmp(normalized, "en", 2u) == 0` can only return 0 when two characters
+  matched, so `normalized[2]` is inside the NUL-terminated string. No new
+  production bug came from static analysis.
 
 ## Recommended fix order
 
 1. C1, C2 (gameplay crash, memory safety).
 2. H1, H2, H3 (UB, persistent data loss, silent audio loss).
 3. M1–M5 (self-test correctness, shutdown semantics, resume affordances).
-4. LOW items as cleanup; L6/L8 need a reproducer before changing code.
+4. LOW items as cleanup; L6/L8 now have reproducer regressions in `--check`.
 
 Regression gate after each change: `make -C native/app check` (rc=0, empty
 stderr) plus an ASan/UBSan run for anything touching memory or save data.
@@ -194,10 +214,10 @@ stderr) plus an ASan/UBSan run for anything touching memory or save data.
 - **M5** — `app_ui_input_from_source()` maps `BOUNCE_INPUT_SOURCE_KP_CONFIRM`
   (numpad 5) to SELECT, joining the producer in `input_state.c` to the menu's
   consumer. The same check asserts both ends.
-- Remaining from the original list: LOW items L5, L6, L8, L9 and L10 only
-  (L1–L4 and L7 are resolved). A fresh ASan+UBSan `--check` build is clean:
-  rc=0 with empty stderr. Audibility is still NOT PROVEN without an openable
-  ALSA device.
+- All items from the original list are now resolved or closed as noise:
+  C1/C2, H1–H3, M1–M5 and L1–L10. A fresh ASan+UBSan `--check` build is clean
+  (rc=0, empty stderr), as is a ThreadSanitizer `audio_player_check` run.
+  Audibility is still NOT PROVEN without an openable ALSA device.
 
 ## Owner follow-up: vendor-aware device recommendation
 

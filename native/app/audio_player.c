@@ -30,9 +30,27 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+/*
+ * L5 -- pthread errors used to be discarded with (void). A failed lock, wait,
+ * signal or join must not be silent: report it once, with the operation, and
+ * return the code so the few callers that can still recover do so. Normal runs
+ * never print anything, which keeps --check's empty-stderr contract.
+ */
+static int bounce_audio_player_pthread_check(int rc, const char *operation)
+{
+    if (rc != 0) {
+        (void)fprintf(stderr, "audio player: %s failed (%d)\n", operation, rc);
+    }
+    return rc;
+}
+
+#define BOUNCE_PTHREAD(expr) \
+    bounce_audio_player_pthread_check((expr), #expr)
 
 #include "audio_backend_null.h"
 #include "audio_synth.h"
@@ -294,17 +312,17 @@ static int bounce_audio_player_enqueue(BounceAudioPlayer *player,
          * NONE, or an identity this layer does not know. Rejected without
          * queueing, without touching the disk, and without blocking.
          */
-        (void)pthread_mutex_lock(&player->mutex);
+        (void)BOUNCE_PTHREAD(pthread_mutex_lock(&player->mutex));
         player->stats.events_rejected++;
-        (void)pthread_mutex_unlock(&player->mutex);
+        (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
         return 0;
     }
 
-    (void)pthread_mutex_lock(&player->mutex);
+    (void)BOUNCE_PTHREAD(pthread_mutex_lock(&player->mutex));
 
     if (player->stop) {
         player->stats.events_rejected++;
-        (void)pthread_mutex_unlock(&player->mutex);
+        (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
         return 0;
     }
 
@@ -326,8 +344,8 @@ static int bounce_audio_player_enqueue(BounceAudioPlayer *player,
     player->count++;
     player->stats.events_enqueued++;
 
-    (void)pthread_cond_signal(&player->cond);
-    (void)pthread_mutex_unlock(&player->mutex);
+    (void)BOUNCE_PTHREAD(pthread_cond_signal(&player->cond));
+    (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
     return 1;
 }
 
@@ -353,20 +371,21 @@ static void *bounce_audio_player_worker(void *argument)
         int written = 0;
 
         /* Claim the oldest entry, if any. */
-        (void)pthread_mutex_lock(&player->mutex);
+        (void)BOUNCE_PTHREAD(pthread_mutex_lock(&player->mutex));
         while (!player->stop && player->count == 0u) {
-            (void)pthread_cond_wait(&player->cond, &player->mutex);
+            (void)BOUNCE_PTHREAD(
+                pthread_cond_wait(&player->cond, &player->mutex));
         }
         if (player->count == 0u) {
             /* stop == 1 and the queue is empty: the worker is finished. */
-            (void)pthread_mutex_unlock(&player->mutex);
+            (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
             break;
         }
         event = player->slots[player->head].event;
         slot_index = player->head;
         player->head = (player->head + 1u) % BOUNCE_AUDIO_PLAYER_QUEUE_CAPACITY;
         player->count--;
-        (void)pthread_mutex_unlock(&player->mutex);
+        (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
 
         /*
          * From here the slot is exclusively ours: `count` was decremented, so
@@ -440,7 +459,7 @@ static void *bounce_audio_player_worker(void *argument)
             }
         }
 
-        (void)pthread_mutex_lock(&player->mutex);
+        (void)BOUNCE_PTHREAD(pthread_mutex_lock(&player->mutex));
         if (!rendered) {
             player->stats.render_errors++;
         } else if (!written) {
@@ -451,8 +470,8 @@ static void *bounce_audio_player_worker(void *argument)
         }
         player->slots[slot_index].frames = frames;
         /* Wake a draining destroyer that is waiting for the ring to empty. */
-        (void)pthread_cond_broadcast(&player->cond);
-        (void)pthread_mutex_unlock(&player->mutex);
+        (void)BOUNCE_PTHREAD(pthread_cond_broadcast(&player->cond));
+        (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
     }
     return NULL;
 }
@@ -497,13 +516,13 @@ BounceAudioPlayer *bounce_audio_player_create(
         return NULL;
     }
 
-    if (pthread_mutex_init(&player->mutex, NULL) != 0) {
+    if (BOUNCE_PTHREAD(pthread_mutex_init(&player->mutex, NULL)) != 0) {
         free(player);
         return NULL;
     }
     player->mutex_ready = 1;
-    if (pthread_cond_init(&player->cond, NULL) != 0) {
-        (void)pthread_mutex_destroy(&player->mutex);
+    if (BOUNCE_PTHREAD(pthread_cond_init(&player->cond, NULL)) != 0) {
+        (void)BOUNCE_PTHREAD(pthread_mutex_destroy(&player->mutex));
         free(player);
         return NULL;
     }
@@ -550,15 +569,16 @@ BounceAudioPlayer *bounce_audio_player_create(
         goto fail;
     }
 
-    if (pthread_create(&player->worker, NULL, bounce_audio_player_worker,
-                       player) != 0) {
+    if (BOUNCE_PTHREAD(pthread_create(&player->worker, NULL,
+                                      bounce_audio_player_worker,
+                                      player)) != 0) {
         goto fail;
     }
     player->thread_started = 1;
 
-    (void)pthread_mutex_lock(&player->mutex);
+    (void)BOUNCE_PTHREAD(pthread_mutex_lock(&player->mutex));
     player->stats.accepting = 1;
-    (void)pthread_mutex_unlock(&player->mutex);
+    (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
     player->running = 1;
     return player;
 
@@ -569,10 +589,10 @@ fail:
         player->slots[i].pcm = NULL;
     }
     if (player->cond_ready) {
-        (void)pthread_cond_destroy(&player->cond);
+        (void)BOUNCE_PTHREAD(pthread_cond_destroy(&player->cond));
     }
     if (player->mutex_ready) {
-        (void)pthread_mutex_destroy(&player->mutex);
+        (void)BOUNCE_PTHREAD(pthread_mutex_destroy(&player->mutex));
     }
     free(player);
     return NULL;
@@ -627,9 +647,9 @@ int bounce_audio_player_stats(BounceAudioPlayer *player,
     if (player == NULL || out == NULL) {
         return 0;
     }
-    (void)pthread_mutex_lock(&player->mutex);
+    (void)BOUNCE_PTHREAD(pthread_mutex_lock(&player->mutex));
     *out = player->stats;
-    (void)pthread_mutex_unlock(&player->mutex);
+    (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
     return 1;
 }
 
@@ -769,7 +789,7 @@ void bounce_audio_player_destroy_with_stats(BounceAudioPlayer *player,
     /* 1. Stop accepting events before anything else. */
     (void)bounce_audio_player_detach_sink(player);
 
-    (void)pthread_mutex_lock(&player->mutex);
+    (void)BOUNCE_PTHREAD(pthread_mutex_lock(&player->mutex));
     player->stop = 1;
     player->stats.accepting = 0;
 
@@ -792,8 +812,8 @@ void bounce_audio_player_destroy_with_stats(BounceAudioPlayer *player,
             wait_for_drain = 0; /* no trustworthy deadline: discard instead */
         }
         while (wait_for_drain && player->count > 0u) {
-            if (pthread_cond_timedwait(&player->cond, &player->mutex, &deadline)
-                != 0) {
+            if (BOUNCE_PTHREAD(pthread_cond_timedwait(
+                    &player->cond, &player->mutex, &deadline)) != 0) {
                 break; /* Timed out: stop waiting, then discard. */
             }
         }
@@ -804,15 +824,15 @@ void bounce_audio_player_destroy_with_stats(BounceAudioPlayer *player,
             player->count = 0u;
         }
     }
-    (void)pthread_mutex_unlock(&player->mutex);
+    (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
 
     /* 2. Wake the worker. It exits once the ring is empty. */
-    (void)pthread_cond_broadcast(&player->cond);
+    (void)BOUNCE_PTHREAD(pthread_cond_broadcast(&player->cond));
 
     /* 3. Join, so any in-flight device write finishes before the backend closes.
      *    This ordering is exactly what makes the close safe. */
     if (player->thread_started) {
-        (void)pthread_join(player->worker, NULL);
+        (void)BOUNCE_PTHREAD(pthread_join(player->worker, NULL));
     }
 
     /*
@@ -825,13 +845,13 @@ void bounce_audio_player_destroy_with_stats(BounceAudioPlayer *player,
     if (wait_for_drain
         && player->backend.state != NULL
         && bounce_audio_backend_is_complete(&player->backend)) {
-        (void)pthread_mutex_lock(&player->mutex);
+        (void)BOUNCE_PTHREAD(pthread_mutex_lock(&player->mutex));
         player->stats.drains_called++;
         if (player->backend.drain(&player->backend)
             != BOUNCE_AUDIO_BACKEND_OK) {
             player->stats.drain_errors++;
         }
-        (void)pthread_mutex_unlock(&player->mutex);
+        (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
     }
 
     /* 5. The backend is now guaranteed idle. */
@@ -846,10 +866,10 @@ void bounce_audio_player_destroy_with_stats(BounceAudioPlayer *player,
         *out = player->stats;
     }
     if (player->cond_ready) {
-        (void)pthread_cond_destroy(&player->cond);
+        (void)BOUNCE_PTHREAD(pthread_cond_destroy(&player->cond));
     }
     if (player->mutex_ready) {
-        (void)pthread_mutex_destroy(&player->mutex);
+        (void)BOUNCE_PTHREAD(pthread_mutex_destroy(&player->mutex));
     }
     free(player);
 }
