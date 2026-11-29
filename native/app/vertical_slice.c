@@ -278,6 +278,8 @@ typedef struct X11PresentationContext {
     /* L1 -- the message_type of a genuine WM close, checked alongside the atom
      * above so an unrelated client cannot forge the save-and-quit edge. */
     Atom wm_protocols_atom;
+    /* M6 -- the modifier bit mapped to XK_Num_Lock on this X server, or 0. */
+    unsigned int numlock_mask;
     RenderTrace *render_trace;
     int running;
     int failed;
@@ -15875,6 +15877,43 @@ static unsigned long token_to_x11_pixel(uint32_t token)
         | (unsigned long)(token & 0xffu);
 }
 
+/*
+ * M6 -- find the modifier bit that XK_Num_Lock is bound to on THIS server.
+ * Hard-coding Mod2 would be wrong on layouts that put NumLock elsewhere.
+ * Returning 0 means "unknown": the event loop then leaves the base keysym
+ * untouched rather than guessing.
+ */
+static unsigned int x11_numlock_modifier_mask(Display *display)
+{
+    XModifierKeymap *modmap;
+    KeyCode numlock;
+    unsigned int mask = 0u;
+    int modifier;
+    int slot;
+
+    if (display == NULL)
+        return 0u;
+    numlock = XKeysymToKeycode(display, XK_Num_Lock);
+    if (numlock == 0u)
+        return 0u;
+    modmap = XGetModifierMapping(display);
+    if (modmap == NULL)
+        return 0u;
+    for (modifier = 0; modifier < 8; ++modifier) {
+        for (slot = 0; slot < modmap->max_keypermod; ++slot) {
+            if (modmap->modifiermap[
+                    modifier * modmap->max_keypermod + slot] == numlock) {
+                mask = (unsigned int)(1u << modifier);
+                break;
+            }
+        }
+        if (mask != 0u)
+            break;
+    }
+    XFreeModifiermap(modmap);
+    return mask;
+}
+
 static int x11_create(X11PresentationContext *context)
 {
     XSetWindowAttributes attributes;
@@ -15887,6 +15926,7 @@ static int x11_create(X11PresentationContext *context)
     context->display = XOpenDisplay(NULL);
     if (context->display == NULL)
         return -1;
+    context->numlock_mask = x11_numlock_modifier_mask(context->display);
 
     context->screen = DefaultScreen(context->display);
     context->window = XCreateSimpleWindow(
@@ -16091,10 +16131,14 @@ static bool x11_keysym_to_source(
          * collision with the level-select digits, with the GodMode detector or
          * with the af level skip: those are XK_0..XK_9 and these are XK_KP_*.
          *
-         * BOTH NumLock STATES ARE LISTED, because X11 delivers a DIFFERENT
-         * KEYSYM for the same physical key depending on NumLock, and
-         * XLookupKeysym(&event.xkey, 0) returns whichever applies. The names and
-         * values are the installed ones, from /usr/include/X11/keysymdef.h:
+         * BOTH FORMS ARE LISTED. XLookupKeysym(&event.xkey, 0) does NOT consult
+         * the event state: on the installed server keycode 87 maps to
+         * `KP_End KP_1`, so index 0 is always the navigation form. M6 promotes
+         * it to the digit form at index 1 only when the event carries the
+         * XK_Num_Lock modifier. The digit cases stay here because the dispatcher
+         * is also driven with already-resolved keysyms and because a layout may
+         * put the digit at index 0. The names and values are the installed ones,
+         * from /usr/include/X11/keysymdef.h:
          *
          *     XK_KP_8     0xffb8    XK_KP_Up     0xff97
          *     XK_KP_2     0xffb2    XK_KP_Down   0xff99
@@ -16141,10 +16185,10 @@ static bool x11_keysym_to_source(
             return true;
         /*
          * THE OTHER SIX KEYPAD KEYS. A player asked for the whole keypad, so 0, 1,
-         * 3, 5, 7 and 9 join 2, 4, 6 and 8. Both NumLock states are listed for
-         * each, for the reason above: X11 delivers a different keysym for the
-         * same physical key, and mapping only the digit form would have left the
-         * feature dead wherever NumLock is off.
+         * 3, 5, 7 and 9 join 2, 4, 6 and 8. Both forms are listed for each, for
+         * the reason above: index 0 is the navigation form and M6 promotes it to
+         * the digit form only under the NumLock modifier. Mapping only one form
+         * would leave either the control or the cheat path dead.
          *
          * THE NAMES ARE THE INSTALLED ONES. From /usr/include/X11/keysymdef.h:
          *
@@ -28897,6 +28941,29 @@ static BounceInputSource app_godmode_source(KeySym key, BounceInputSource source
 }
 
 /*
+ * M6 -- keypad 1/3 alias the e.java:339/344 level-skip keys. The mapping is
+ * keyed off the RESOLVED keysym so it only fires with NumLock on (or another
+ * layout that really emits XK_KP_1/XK_KP_3); NumLock-off XK_KP_End/XK_KP_Next
+ * stay navigation. Like the GodMode alias this is a read-only translation at
+ * the cheat consumer: bounce_input_apply_source() still receives the original
+ * KP_* source, so input.numeric[], level selection and T9 movement are untouched.
+ */
+static BounceInputSource app_level_skip_source(
+    KeySym key,
+    BounceInputSource source
+)
+{
+    switch (key) {
+        case XK_KP_1:
+            return BOUNCE_INPUT_SOURCE_NUM1;
+        case XK_KP_3:
+            return BOUNCE_INPUT_SOURCE_NUM3;
+        default:
+            return source;
+    }
+}
+
+/*
  * STEP 65-H -- app_request_w1_completion(), the producer seam for e.java:407.
  *
  *   e.java:405-408   case 8:
@@ -29309,10 +29376,11 @@ static int x11_dispatch_event(
              * excluded by the same BOUNCE_APP_STATE_GAMEPLAY gate.
              */
             /*
-             * NATIVE ADDITION -- a keypad 7/8/9 enters this block even though it
-             * has no BOUNCE_INPUT_SOURCE of its own, because XK_KP_7 and XK_KP_9
-             * are unmapped and would otherwise be rejected by `recognized_input`
-             * before the detector ever saw them.
+             * NATIVE ADDITION -- keypad 7/8/9 are admitted by their KEYSYM, not
+             * by the source handed to bounce_input_apply_source(). With NumLock
+             * on, M6 resolves the base navigation keysym to XK_KP_7/8/9; with it
+             * off the base keysyms remain XK_KP_Home/Up/Prior and are NOT digits
+             * here. app_keypad_godmode_key() therefore sees only real digit forms.
              *
              * THAT IS NOT A NEW GATE. Java reads these three digits as RAW KEY
              * CODES in e.keyPressed (e.java:349/356/369 on cases 55/56/57), not
@@ -29321,9 +29389,9 @@ static int x11_dispatch_event(
              * untouched and still excludes every menu and sub-screen, exactly as
              * the comment above this block requires.
              *
-             * XK_KP_8 was ALREADY recognised, as KP_UP, so its admission here
-             * changes nothing about whether it enters -- only about which value
-             * the detector receives.
+             * XK_KP_7/8/9 also have KP_* movement sources, but those are kept
+             * out of the detector: app_godmode_source() below converts the
+             * KEYSYM to NUM7/8/9, and the original source still drives movement.
              */
             if (pressed
                 && (recognized_input || app_keypad_godmode_key(key))
@@ -29456,8 +29524,16 @@ static int x11_dispatch_event(
                  * which made both keys dead without af -- the recorded G5
                  * deviation. Only the level arithmetic stays behind `af`.
                  */
-                if (source == BOUNCE_INPUT_SOURCE_NUM1
-                    || source == BOUNCE_INPUT_SOURCE_NUM3) {
+                /*
+                 * M6 -- read the NUM1/NUM3 consumer through the keysym alias so
+                 * NumLock-on keypad 1/3 take the SAME path as the top row. The
+                 * original `source` is still what bounce_input_apply_source()
+                 * receives below, so no held/numeric state is redefined.
+                 */
+                const BounceInputSource skip_source =
+                    app_level_skip_source(key, source);
+                if (skip_source == BOUNCE_INPUT_SOURCE_NUM1
+                    || skip_source == BOUNCE_INPUT_SOURCE_NUM3) {
                     /*
                      * STEP 65-B2 -- this block no longer reloads. It now only
                      * records the request, exactly as Java's key handler does:
@@ -29483,7 +29559,7 @@ static int x11_dispatch_event(
                      * the level simply does not move and the request reloads it.
                      */
                     if (app->af) {
-                        if (source == BOUNCE_INPUT_SOURCE_NUM1) {
+                        if (skip_source == BOUNCE_INPUT_SOURCE_NUM1) {
                             app->flow.level_id--;
                             if (app->flow.level_id < BOUNCE_APP_FIRST_LEVEL_ID)
                                 app->flow.level_id = BOUNCE_APP_LAST_LEVEL_ID;
@@ -30438,13 +30514,19 @@ static int x11_dispatch_event(
  *
  * THE AUTO-REPEAT FILTER IS UNCHANGED IN MEANING. It was `if (type is key) { if
  * (discard) continue; key = XLookupKeysym(...); ... }`. It is now the same test
- * first and the same two calls second, with the branch hoisted rather than
- * rewritten:
+ * first and the same keysym lookup second, with the M6 NumLock promotion added
+ * at the one place that has a Display and the event state. The branch itself was
+ * hoisted rather than rewritten:
  *
  *     if (x11_discard_autorepeat_pair(context->display, &event))
  *         continue;
  *     if (event->type == KeyPress || event->type == KeyRelease)
- *         key = XLookupKeysym(&event->xkey, 0);
+ *         key = x11_resolve_keysym(
+ *             XLookupKeysym(&event->xkey, 0),
+ *             XLookupKeysym(&event->xkey, 1),
+ *             state,
+ *             numlock_mask
+ *         );
  *
  * Calling the filter for a NON-key event is a no-op by its own first test
  * (`event->type != KeyRelease`), so hoisting it changes nothing for MapNotify,
@@ -30456,6 +30538,50 @@ static int x11_dispatch_event(
  * the dispatcher cannot write back into the loop's variable -- the loop's `event`
  * has the same lifetime it always had.
  */
+/*
+ * M6 -- XLookupKeysym(event, 0) reads the keypad's UNADJUSTED keysym: on this
+ * server keycode 87 is `KP_End KP_1`, so with NumLock on the digit form is only
+ * at index 1. The old call therefore never delivered XK_KP_0..XK_KP_9 from a
+ * physical keypad, which is why top-row cheats worked and numpad cheats did not.
+ * Promote ONLY a keypad navigation keysym, ONLY while the NumLock modifier is
+ * set, and ONLY when index 1 is a keypad digit. Everything else -- including
+ * Shift on the top row and NumLock-off navigation -- keeps its old base keysym.
+ */
+static bool x11_keysym_is_keypad_navigation(KeySym key)
+{
+    switch (key) {
+        case XK_KP_Home:
+        case XK_KP_Up:
+        case XK_KP_Prior:
+        case XK_KP_Left:
+        case XK_KP_Begin:
+        case XK_KP_Right:
+        case XK_KP_End:
+        case XK_KP_Down:
+        case XK_KP_Next:
+        case XK_KP_Insert:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static KeySym x11_resolve_keysym(
+    KeySym base,
+    KeySym shifted,
+    unsigned int state,
+    unsigned int numlock_mask
+)
+{
+    if (numlock_mask != 0u
+        && (state & numlock_mask) != 0u
+        && x11_keysym_is_keypad_navigation(base)
+        && shifted >= XK_KP_0
+        && shifted <= XK_KP_9)
+        return shifted;
+    return base;
+}
+
 static int x11_process_events(
     X11PresentationContext *context,
     BounceApp *app
@@ -30479,8 +30605,15 @@ static int x11_process_events(
          */
         if (x11_discard_autorepeat_pair(context->display, &event))
             continue;
-        if (event.type == KeyPress || event.type == KeyRelease)
+        if (event.type == KeyPress || event.type == KeyRelease) {
             key = XLookupKeysym(&event.xkey, 0);
+            key = x11_resolve_keysym(
+                key,
+                XLookupKeysym(&event.xkey, 1),
+                (unsigned int)event.xkey.state,
+                context->numlock_mask
+            );
+        }
         rc = x11_dispatch_event(context, app, &event, key);
         if (rc != 0)
             return rc;
@@ -31882,15 +32015,95 @@ static int verify_instructions_scroll(void)
 }
 
 /*
+ * M6 -- the event-loop keysym promotion, tested as a pure function.
+ *
+ * x11_process_events() needs a live Display for XLookupKeysym, so the policy is
+ * split out: this verifier feeds it the base (index 0) and digit (index 1)
+ * keysyms that Xlib would return, plus the event's modifier state. The existing
+ * dispatcher verifiers then prove that the promoted digit reaches the cheats.
+ */
+static int verify_numlock_keysym_resolution(void)
+{
+    static const struct {
+        KeySym navigation;
+        KeySym digit;
+    } pairs[10] = {
+        { XK_KP_Home,   XK_KP_7 },
+        { XK_KP_Up,     XK_KP_8 },
+        { XK_KP_Prior,  XK_KP_9 },
+        { XK_KP_Left,   XK_KP_4 },
+        { XK_KP_Begin,  XK_KP_5 },
+        { XK_KP_Right,  XK_KP_6 },
+        { XK_KP_End,    XK_KP_1 },
+        { XK_KP_Down,   XK_KP_2 },
+        { XK_KP_Next,   XK_KP_3 },
+        { XK_KP_Insert, XK_KP_0 }
+    };
+    const unsigned int numlock = 1u << 2; /* synthetic modifier bit */
+    size_t i;
+    int bad = 0;
+
+    for (i = 0u; i < sizeof pairs / sizeof pairs[0]; ++i) {
+        if (x11_resolve_keysym(
+                pairs[i].navigation,
+                pairs[i].digit,
+                numlock,
+                numlock
+            ) != pairs[i].digit) {
+            fprintf(stderr,
+                    "numlock keysym: digit %u was not promoted under NumLock\n",
+                    (unsigned int)i);
+            bad++;
+        }
+        /* No NumLock modifier: the navigation keysym must survive. */
+        if (x11_resolve_keysym(
+                pairs[i].navigation,
+                pairs[i].digit,
+                0u,
+                numlock
+            ) != pairs[i].navigation) {
+            fprintf(stderr,
+                    "numlock keysym: digit %u leaked without NumLock\n",
+                    (unsigned int)i);
+            bad++;
+        }
+        /* No mapping for NumLock on this server: do not guess a mask. */
+        if (x11_resolve_keysym(
+                pairs[i].navigation,
+                pairs[i].digit,
+                numlock,
+                0u
+            ) != pairs[i].navigation) {
+            fprintf(stderr,
+                    "numlock keysym: digit %u promoted without a mask\n",
+                    (unsigned int)i);
+            bad++;
+        }
+    }
+    /* Top row, missing shift symbol and a non-keypad shift are unchanged. */
+    if (x11_resolve_keysym(XK_7, NoSymbol, numlock, numlock) != XK_7
+        || x11_resolve_keysym(
+               XK_KP_Home, NoSymbol, numlock, numlock) != XK_KP_Home
+        || x11_resolve_keysym(
+               XK_KP_Home, XK_7, numlock, numlock) != XK_KP_Home) {
+        fprintf(stderr, "numlock keysym: a non-keypad key was rewritten\n");
+        bad++;
+    }
+    printf("NUMLOCK-KEYMAP digits=10/10 no_mask=unchanged top_row=unchanged %s\n",
+           bad == 0 ? "PASS" : "FAIL");
+    return bad == 0 ? 0 : -1;
+}
+
+/*
  * ============================================================================
  * NATIVE ADDITION -- THE NUMERIC KEYPAD AS A GodMode DIGIT ALIAS.
  * ============================================================================
  *
- * WHAT THIS IS. x11_keysym_to_source() leaves XK_KP_7 and XK_KP_9 unmapped, so
- * before this change a keypad 7/8/9 could not reach the GodMode automaton at
- * all -- the `7 8 7 8 9 8` sequence was untypable without a top-row keyboard. The
- * keypad now supplies the same three digit values to the SAME existing detector.
- * No arm, column, state or second automaton was added.
+ * WHAT THIS IS. Before M6 the event loop never produced XK_KP_7/8/9 from a
+ * physical keypad -- index 0 is the navigation form -- so the `7 8 7 8 9 8`
+ * sequence was untypable without a top-row keyboard. The keysym alias below
+ * supplies the same three digit values to the SAME existing detector. No arm,
+ * column, state or second automaton was added.
  *
  * EVERY CASE ENTERS THROUGH x11_dispatch_event, with a stack-built XEvent and a
  * real loaded level, because the thing under test is the routing and not the
@@ -32734,6 +32947,7 @@ static int verify_cheat_level_keys(void)
     };
     BounceLevel *level = NULL;
     BounceRuntimeLevelTiles *runtime = NULL;
+    bool keypad_alias = false;
     int bad = 0;
 
     if (bounce_level_load_file(path, &level) != BOUNCE_LEVEL_LOAD_OK
@@ -32822,6 +33036,56 @@ static int verify_cheat_level_keys(void)
                 bad++;
             }
         }
+    }
+
+    /*
+     * --- B2: M6 -- NumLock-on keypad 1/3 reach the SAME consumer as top-row
+     * 1/3. The alias is keysym-only: NumLock-off XK_KP_End/XK_KP_Next stay
+     * navigation, and bounce_input_apply_source() still sees the KP_* source,
+     * so level selection and input.numeric[] are untouched.
+     */
+    {
+        BounceApp app;
+        X11PresentationContext context;
+        XEvent event;
+        const int level_before = 2;
+        bool alias = true;
+
+        init_static_response_app(&app, runtime, 36, 240, 0, 0);
+        dispatch_fixture_context(&context);
+        (void)bounce_app_flow_restore_persisted_t9(&app.flow, true);
+        app.flow.level_id = level_before;
+        app.af = true;
+        app.level_reload_requested = false;
+
+        fill_key_event(&event, KeyPress, 87u, 1u, 100u);
+        if (x11_dispatch_event(&context, &app, &event, XK_KP_1) != 0
+            || !app.level_reload_requested
+            || app.flow.level_id != level_before - 1) {
+            fprintf(stderr, "M6: keypad 1 did not warp like top-row 1\n");
+            alias = false;
+        }
+        if (x11_dispatch_event(&context, &app, &event, XK_KP_3) != 0
+            || app.flow.level_id != level_before) {
+            fprintf(stderr, "M6: keypad 3 did not warp back like top-row 3\n");
+            alias = false;
+        }
+        /* NumLock-off forms must not arm the level-skip request at all. */
+        app.flow.level_id = level_before;
+        app.level_reload_requested = false;
+        if (x11_dispatch_event(&context, &app, &event, XK_KP_End) != 0
+            || app.level_reload_requested
+            || app.flow.level_id != level_before
+            || x11_dispatch_event(&context, &app, &event, XK_KP_Next) != 0
+            || app.level_reload_requested
+            || app.flow.level_id != level_before) {
+            fprintf(stderr, "M6: NumLock-off keypad 1/3 reached the cheat\n");
+            alias = false;
+        }
+        keypad_alias = alias;
+        if (!alias)
+            bad++;
+        /* A/B share `runtime`; shutdown would free it before the final destroy. */
     }
 
     /*
@@ -32921,7 +33185,8 @@ static int verify_cheat_level_keys(void)
     bounce_level_destroy(level);
     if (bad == 0)
         printf("G5-LEVELKEYS no-af=request-only af=warp-accumulate-wrap"
-               " e2e=reset-gate-reload latch=one-shot PASS\n");
+               " keypad-alias=%s e2e=reset-gate-reload latch=one-shot PASS\n",
+               keypad_alias ? "yes" : "no");
     return bad == 0 ? 0 : -1;
 }
 
@@ -39958,6 +40223,10 @@ int main(int argc, char **argv)
      */
     if (verify_keypad_godmode_alias() != 0) {
         fprintf(stderr, "keypad godmode alias verification failed\n");
+        goto cleanup;
+    }
+    if (verify_numlock_keysym_resolution() != 0) {
+        fprintf(stderr, "numlock keysym resolution verification failed\n");
         goto cleanup;
     }
     if (verify_god_mode_cheat_activation() != 0) {
