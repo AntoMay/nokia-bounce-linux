@@ -52,6 +52,7 @@ typedef struct BounceAudioPulseState {
     pa_simple *stream; /* NULL until a successful open */
     unsigned int sample_rate_hz;
     unsigned int channels;
+    unsigned int volume; /* 0..100, mirrored to the sink-input's slider */
     int open;
     char device[BOUNCE_AUDIO_PULSE_DEVICE_CAPACITY]; /* "" = default sink */
     char error[BOUNCE_AUDIO_PULSE_ERROR_CAPACITY];
@@ -73,6 +74,21 @@ BounceAudioBackendStatus bounce_audio_backend_pulse_init(
  * check can REPORT host availability without asserting it or making noise.
  */
 int bounce_audio_backend_pulse_server_available(void);
+
+/*
+ * Mirror the game's 0..100 volume onto the desktop sink-input slider. The value
+ * is always stored; it is applied to the Pulse/PipeWire server only when a
+ * stream is open AND this process's "Nokia Bounce Linux" sink input is found.
+ * Returns 1 when the server was actually updated, 0 when only local state
+ * changed (closed backend, no matching stream, or a server failure). A failed
+ * update is reported, never retried against another stream.
+ *
+ * When this returns 1 the audio player stops applying its own software gain:
+ * the desktop mixer becomes the single gain stage, so the slider matches the
+ * in-game number instead of attenuating the PCM twice.
+ */
+int bounce_audio_backend_pulse_set_volume(BounceAudioPulseState *state,
+                                          unsigned int volume);
 
 /* Zero the state, closing nothing. Safe with NULL. */
 void bounce_audio_backend_pulse_reset(BounceAudioPulseState *state);

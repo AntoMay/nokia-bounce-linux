@@ -208,3 +208,13 @@ to it, no fallback or Null downgrade exists, and a build without the library
 reports the backend unavailable. `check-audio-backend-pulse` covers construction
 and error edges without writing a sample. This is an owner-authorized dependency
 addition, not a Java-parity claim.
+
+Owner follow-up: the 0–100 Audio slider now mirrors to the PipeWire sink-input
+slider. The backend skips software gain only when that mirror succeeded, so a
+failed server update cannot defeat volume 0. A short-lived Pulse context finds
+only this process's `Nokia Bounce Linux` / `game audio` stream (PID-matched),
+retries the LIST briefly because `pa_simple_new()` publishes the sink input
+asynchronously, and never touches Brave's stream. BACK out of the Audio page
+explicitly persists the displayed volume; `bounce_persistence_save_volume()`
+preserves records 1/2/3/4/5/7, so Continue and New Game progress are unchanged
+(verified with a record-compare probe: records12_equal=1, record3_equal=1).

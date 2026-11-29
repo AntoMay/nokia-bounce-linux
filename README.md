@@ -146,6 +146,15 @@ this backend reports unavailable. Cover: `make -C native/app
 check-audio-backend-pulse` (state machine only, no sample written); the routing
 itself is verified live with `pactl` while the game runs.
 
+**Volume.** The Audio page's slider (0–100, step 5, mouse or LEFT/RIGHT) mirrors
+to this backend's desktop sink-input slider, so the game and the system mixer
+show the same value; when the mirror succeeds the mixer is the only gain stage,
+and the software-gain fallback (including hard mute at 0) stays in force if it
+does not. Moving the slider commits record 6 on the change, and pressing BACK
+out of the Audio page commits whatever it shows. That write is a record-6-only
+read-modify-write: records 1/2/3 (Continue/New Game progress) and 4/5/7 are
+carried across unchanged.
+
 `auto` and `alsa` fail audio init cleanly when the selected device cannot be
 opened; the game keeps running without sound. `null` is selected only when
 asked for by name (tests and headless runs), never as an automatic fallback.

@@ -29096,6 +29096,9 @@ static int x11_dispatch_event(
         bool t9_before;
         /* BL-004: sampled before the UI press, to detect a volume change. */
         unsigned int volume_before;
+        /* BACK out of the Audio page commits the slider even if it did not move
+         * on this exact press (e.g. a pointer drag already applied it). */
+        bool back_from_audio;
         /*
          * STEP CONTINUE-RETURN: sampled before the UI press, so the arrival at the main
          * menu can be told apart from a press made while already there. See the refresh
@@ -29659,6 +29662,11 @@ static int x11_dispatch_event(
                  * volume row) commits, and navigation writes nothing.
                  */
                 volume_before = bounce_app_flow_settings_volume(&app->flow);
+                back_from_audio
+                    = app->flow.state == BOUNCE_APP_STATE_SETTINGS
+                      && bounce_app_flow_settings_page(&app->flow)
+                          == BOUNCE_SETTINGS_PAGE_AUDIO
+                      && ui_input == BOUNCE_UI_INPUT_BACK;
                 /*
                  * STEP CONTINUE-RETURN -- AND THE MAIN MENU ARRIVAL IS SAMPLED TOO.
                  * bounce_app_flow_enter_menu() resets the menu, so this flag has to be
@@ -29697,6 +29705,20 @@ static int x11_dispatch_event(
                  * for the same reason.
                  */
                 app_commit_volume_change(app, volume_before);
+                /*
+                 * BL-004 BACK COMMIT. LEFT/RIGHT already commits on the change;
+                 * a pointer drag can also land the slider on a value and then
+                 * leave the page without another volume-changing press. BACK
+                 * writes whatever the slider shows, so "set 90, press BACK"
+                 * is durable. bounce_persistence_save_volume() is a
+                 * read-modify-write of record 6 only: records 1/2/3 (Continue
+                 * and New Game) and 4/5/7 are carried across untouched.
+                 */
+                if (back_from_audio) {
+                    app_persist_volume(app);
+                    app->last_persisted_volume
+                        = bounce_app_flow_settings_volume(&app->flow);
+                }
                 /*
                  * STEP CONTINUE-RETURN -- RE-DERIVE CONTINUE ON EVERY ARRIVAL AT THE
                  * MAIN MENU. THIS IS THE FIX.
@@ -30276,6 +30298,11 @@ static int x11_dispatch_event(
                     app_commit_volume_change(app, volume_before);
                 }
             } else if (event->xbutton.button == Button3) {
+                /* Right-click is BACK; commit the Audio slider on that edge. */
+                const bool back_from_audio
+                    = app->flow.state == BOUNCE_APP_STATE_SETTINGS
+                      && bounce_app_flow_settings_page(&app->flow)
+                          == BOUNCE_SETTINGS_PAGE_AUDIO;
                 if (bounce_ui_shell_handle_click(
                         &app->flow,
                         (int)event->xbutton.x,
@@ -30283,6 +30310,11 @@ static int x11_dispatch_event(
                     && bounce_game_sync_ui_state(app) != 0) {
                     context->failed = 1;
                     return 0;
+                }
+                if (back_from_audio) {
+                    app_persist_volume(app);
+                    app->last_persisted_volume
+                        = bounce_app_flow_settings_volume(&app->flow);
                 }
             }
         } else if (event->type == ClientMessage) {

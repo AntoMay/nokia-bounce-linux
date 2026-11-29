@@ -63,6 +63,13 @@ struct BounceAudioPlayer {
      * not exclude this reader anyway.
      */
     _Atomic unsigned int volume;
+    /*
+     * PipeWire only: 1 when the desktop sink-input slider accepted the game's
+     * volume, so the worker must NOT apply software gain a second time. When
+     * the mirror fails the old software gain stays in force, which keeps
+     * volume 0 a hard mute even if the desktop server is misbehaving.
+     */
+    _Atomic int pulse_sink_controls_gain;
     BounceAudioPlayerBackend requested;
 
     BounceAudioBackend backend;
@@ -197,6 +204,15 @@ static int bounce_audio_player_open_backend(BounceAudioPlayer *player,
         if (player->backend.open(&player->backend, &player->format, device_name)
             != BOUNCE_AUDIO_BACKEND_OK) {
             return 0; /* Reported, never worked around. */
+        }
+        {
+            const unsigned int volume = atomic_load_explicit(
+                &player->volume, memory_order_relaxed);
+            const int mirrored
+                = bounce_audio_backend_pulse_set_volume(player->pulse_state,
+                                                        volume);
+            atomic_store_explicit(&player->pulse_sink_controls_gain,
+                                  mirrored ? 1 : 0, memory_order_relaxed);
         }
         (void)snprintf(player->backend_name, sizeof(player->backend_name),
                        "pipewire");
@@ -388,11 +404,21 @@ static void *bounce_audio_player_worker(void *argument)
                  * atomic load because the UI thread writes this field
                  * concurrently; relaxed is enough for a single scalar
                  * whose next render is the only observation point.
+                 *
+                 * The PipeWire path is the one exception: when the desktop
+                 * sink-input slider accepted the same value, the mixer is
+                 * already the gain stage and applying it here too would
+                 * attenuate twice. If that mirror failed, the flag stays 0
+                 * and this software gain remains the only gain, including
+                 * the hard mute at volume 0.
                  */
                 {
                     const unsigned int volume = atomic_load_explicit(
                         &player->volume, memory_order_relaxed);
-                    if (volume < BOUNCE_AUDIO_VOLUME_MAX) {
+                    if (volume < BOUNCE_AUDIO_VOLUME_MAX
+                        && !atomic_load_explicit(
+                            &player->pulse_sink_controls_gain,
+                            memory_order_relaxed)) {
                         const double gain
                             = (double)volume
                               / (double)BOUNCE_AUDIO_VOLUME_MAX;
@@ -620,6 +646,15 @@ int bounce_audio_player_set_volume(BounceAudioPlayer *player,
     }
     /* H1 -- pairs with the worker's relaxed load; no queue lock is needed. */
     atomic_store_explicit(&player->volume, volume, memory_order_relaxed);
+#if BOUNCE_AUDIO_HAVE_PULSE
+    if (player->requested == BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE
+        && player->pulse_state != NULL) {
+        const int mirrored = bounce_audio_backend_pulse_set_volume(
+            player->pulse_state, volume);
+        atomic_store_explicit(&player->pulse_sink_controls_gain,
+                              mirrored ? 1 : 0, memory_order_relaxed);
+    }
+#endif
     return 0;
 }
 

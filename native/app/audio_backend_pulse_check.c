@@ -52,6 +52,18 @@ int main(void)
            "an explicit sink name is remembered verbatim");
     expect(state.stream == NULL && state.open == 0,
            "init opens no connection");
+    expect(state.volume == 100u, "init defaults to full volume");
+    expect(bounce_audio_backend_pulse_set_volume(&state, 40u) == 0
+               && state.volume == 40u,
+           "a closed backend stores the volume without connecting");
+    expect(bounce_audio_backend_pulse_set_volume(&state, 250u) == 0
+               && state.volume == 100u,
+           "an out-of-range volume is clamped, never wrapped");
+    expect(bounce_audio_backend_pulse_set_volume(&state, 0u) == 0
+               && state.volume == 0u,
+           "stored zero is a valid mute, not an absent value");
+    expect(bounce_audio_backend_pulse_set_volume(NULL, 50u) == 0,
+           "set_volume(NULL, ...) is a safe no-op");
 
     bounce_audio_backend_default_format(&format);
     expect(backend.write_pcm(&backend, NULL, 1)
@@ -79,8 +91,9 @@ int main(void)
 
     bounce_audio_backend_pulse_reset(&state);
     expect(state.device[0] == '\0' && state.error[0] == '\0'
-               && state.open == 0 && state.stream == NULL,
-           "reset clears name, error and open flag");
+               && state.open == 0 && state.stream == NULL
+               && state.volume == 100u,
+           "reset clears name, error, open flag and volume");
 
     (void)printf("  live server observation (not an assertion)\n");
     (void)printf("      ..   pulse/pipeWire server reachable: %s\n",
