@@ -74,8 +74,9 @@ cp "$WORK/icon-256.png" "$OUT/bounce-icon-256.png"
 # and therefore required at LOAD time). Bundling only X11/png/ALSA left an
 # AppImage that exited 127 on a host without PulseAudio. Bundle the exact
 # dependency closure of those two libraries instead of copying all of /usr/lib:
-# libpulsecommon, dbus, sndfile and its codecs, systemd, asyncns, cap and the
-# X11-xcb bridge. libc, libm and the loader stay on the host by design.
+# libpulsecommon, dbus, sndfile and its codecs, systemd, asyncns, cap (when
+# present in the host's closure) and the X11-xcb bridge. libc, libm and the
+# loader stay on the host by design.
 # libpulsecommon carries the server version in its SONAME, so discover it from
 # ldd rather than hard-coding a version that will rot on the next distro update.
 echo "libs: bundling runtime dependency closure"
@@ -92,7 +93,17 @@ for l in libX11.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6 \
          libasyncns.so.0 libFLAC.so.14 libvorbis.so.0 libvorbisenc.so.2 \
          libopus.so.0 libogg.so.0 libmpg123.so.0 libmp3lame.so.0 libcap.so.2; do
     p=$(ldd "$BIN" | awk -v n="$l" '$1==n {print $3}')
-    [ -n "$p" ] || { echo "  missing $l" >&2; exit 1; }
+    if [ -z "$p" ]; then
+        # Some libsystemd builds do not pull in libcap at all. There is then
+        # nothing to bundle; the final ldd check still catches any genuinely
+        # unresolved dependency on hosts where libcap is required.
+        if [ "$l" = libcap.so.2 ]; then
+            echo "  libcap.so.2: not in closure, skipping"
+            continue
+        fi
+        echo "  missing $l" >&2
+        exit 1
+    fi
     cp -L "$p" "$APPDIR/usr/lib/"
 done
 # Fail the build here, not at a player's launch, if the closure is incomplete.
