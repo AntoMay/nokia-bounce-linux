@@ -2806,6 +2806,17 @@ static void app_apply_reset_to_default(BounceApp *app)
     (void)bounce_persistence_save(&records);
     (void)bounce_persistence_save_theme_index(0);
     (void)bounce_persistence_save_t9_enabled(1);
+    /*
+     * R7 -- volume is a STORED setting, so resetting only the in-memory flow
+     * would leave the old value on disk and hand it straight back on the next
+     * launch. Writing the default here is the store-side half of the
+     * `settings.volume = BOUNCE_AUDIO_VOLUME_DEFAULT` assignment in
+     * bounce_app_flow_reset_to_default(); `bounce_persistence_save()` above is
+     * read-modify-write and deliberately preserves record 6, so it cannot do
+     * this job. Presence-aware encoding keeps a legal stored 0 distinct from
+     * an absent record, and this write makes both cases become the default.
+     */
+    (void)bounce_persistence_save_volume((int32_t)BOUNCE_AUDIO_VOLUME_DEFAULT);
     /* G4 -- the language returns to the default English, store-side. The flow
      * half is bounce_app_flow_reset_to_default(), which already resets
      * applied_language_index to BOUNCE_DEFAULT_LANGUAGE_INDEX. */
@@ -25714,6 +25725,11 @@ static int verify_continue_publication(void)
     bool live_store_present = false;
     bool live_store_in_level = false;
     bool live_row_shown = false;
+    /* G13 -- Escape from PAUSE is a native session end, not a suspended one. */
+    bool paused_released = false;
+    bool paused_store_in_level = false;
+    bool paused_row_shown = false;
+    bool paused_input_cleared = false;
     int bad = 0;
 
     memcpy(root, template, sizeof root);
@@ -25789,6 +25805,49 @@ static int verify_continue_publication(void)
     }
     bounce_game_shutdown(&app);
 
+    /* ---------- PHASE C (G13): Escape out of PAUSE must end the session ---------- */
+    memset(&prime, 0, sizeof prime);
+    prime.b1 = (uint8_t)BOUNCE_PERSISTENCE_RECORD3_B1_NONE;
+    prime.level = 11;
+    prime.lives = -1;
+    (void)bounce_persistence_save_record3(&prime);
+
+    memset(&app, 0, sizeof app);
+    if (bounce_game_init(&app) == 0
+        && bounce_game_enter_menu(&app) == 0
+        && drive_app_to_level_loaded(&app, door_list_index(5), 5) == 0
+        && app_advance_level_loaded_to_player_initialized(&app) == 0
+        && app_advance_player_initialized_to_runtime_initialized(&app) == 0
+        && app_advance_runtime_initialized_to_camera_initialized(&app) == 0
+        && app_advance_camera_initialized_to_activated(&app) == 0
+        && bounce_game_initialize_game_timer(&app) == 0) {
+        dispatch_fixture_context(&context);
+        /* P is pressed and HELD: input.pause must not survive the menu edge. */
+        fill_key_event(&event, KeyPress, 33u, 1u, 100u);
+        if (x11_dispatch_event(&context, &app, &event, XK_p) == 0
+            && app.flow.state == BOUNCE_APP_STATE_PAUSE) {
+            fill_key_event(&event, KeyPress, 9u, 1u, 100u);
+            if (x11_dispatch_event(&context, &app, &event, XK_Escape) == 0) {
+                (void)bounce_persistence_load_record3(&back, &present);
+                paused_released
+                    = app.flow.state == BOUNCE_APP_STATE_MENU
+                      && app.state == BOUNCE_GAME_STATE_MENU
+                      && app.level == NULL
+                      && app.runtime == NULL
+                      && !app.player.initialized
+                      && !bounce_game_timer_is_started(&app.game_timer)
+                      && app.canonical_next_tick_ms == 0;
+                paused_store_in_level = present
+                    && back.b1 == BOUNCE_PERSISTENCE_RECORD3_B1_IN_LEVEL
+                    && back.level == 5;
+                paused_row_shown = app.flow.state == BOUNCE_APP_STATE_MENU
+                    && bounce_app_flow_menu_item_enabled(&app.flow, 0u);
+                paused_input_cleared = !app.input.pause;
+            }
+        }
+    }
+    bounce_game_shutdown(&app);
+
     if (saved_ok)
         (void)setenv("XDG_DATA_HOME", saved, 1);
     else
@@ -25799,19 +25858,29 @@ static int verify_continue_publication(void)
         || !gameover_row_hidden
         || !live_store_present
         || !live_store_in_level
-        || !live_row_shown) {
+        || !live_row_shown
+        || !paused_released
+        || !paused_store_in_level
+        || !paused_row_shown
+        || !paused_input_cleared) {
         bad = 1;
     }
     printf("CONTINUE-PUBLISH stale_primed=%s gameover_store_inert=%s"
            " gameover_row_hidden=%s live_store_present=%s"
            " live_store_in_level=%s live_row_shown=%s"
-           " expected=yes yes yes yes yes yes %s\n",
+           " paused_released=%s paused_store=%s paused_row=%s"
+           " paused_input_cleared=%s"
+           " expected=yes yes yes yes yes yes yes yes yes yes %s\n",
            stale_primed ? "yes" : "no",
            gameover_store_inert ? "yes" : "no",
            gameover_row_hidden ? "yes" : "no",
            live_store_present ? "yes" : "no",
            live_store_in_level ? "yes" : "no",
            live_row_shown ? "yes" : "no",
+           paused_released ? "yes" : "no",
+           paused_store_in_level ? "yes" : "no",
+           paused_row_shown ? "yes" : "no",
+           paused_input_cleared ? "yes" : "no",
            bad == 0 ? "PASS" : "FAIL");
     return bad == 0 ? 0 : -1;
 }
@@ -28915,7 +28984,8 @@ static bool x11_god_mode_sequence_step(
  * THE SCOPE, STATED AS WHAT IT IS NOT. bounce_input_apply_source() still receives
  * the ORIGINAL source a few lines below, so input.numeric[] is untouched and level
  * selection still consumes only the top row; and XK_KP_8 still yields KP_UP, so
- * the T9 jump is untouched. See reverse/KEYPAD-GODMODE-ALIAS-AUDIT.md.
+ * the T9 jump is untouched. The design rationale is tracked in
+ * audit/native-bug-audit.md (M6) and commits 000a413 / e10c063.
  *
  * XK_KP_5 IS DELIBERATELY ABSENT. The recovered game has no FIRE: e.java:405 is
  * the af-gated level-skip latch, and the only other candidate, confirm_start, is a
@@ -30163,6 +30233,7 @@ static int x11_dispatch_event(
             } else if (key == XK_Escape) {
                 bool was_canonical_gameplay;
                 bool was_terminal_gameplay;
+                bool was_paused;
                 /*
                  * STEP G-R3-T2 -- the flow state this edge is leaving, sampled
                  * at the same point as the two existing pre-change samples
@@ -30200,16 +30271,18 @@ static int x11_dispatch_event(
                  * purely that the finished session still owned the resources.
                  *
                  * Sampling the pre-change flow state is what keeps this narrow.
-                 * Only the two states in which the session has ENDED are added.
-                 * BOUNCE_APP_STATE_PAUSE is deliberately NOT added: pausing
-                 * suspends a session rather than ending it, so its stale-runtime
-                 * case is a separate gap, documented and not fixed here. Every
+                 * The two states in which the session has ENDED are added, and so
+                 * is BOUNCE_APP_STATE_PAUSE: pausing suspends rather than ends a
+                 * session, but Escape out of PAUSE still leaves the level and
+                 * runtime installed, so the same release is required. Every
                  * other destination (SPLASH, the UI states, GAMEPLAY_ENTRY)
                  * owns no loaded level, so nothing else changes.
                  */
                 was_terminal_gameplay =
                     app->flow.state == BOUNCE_APP_STATE_LEVEL_COMPLETE
                     || app->flow.state == BOUNCE_APP_STATE_GAME_OVER;
+                /* G13 -- sampled before the MENU event rewrites flow.state. */
+                was_paused = app->flow.state == BOUNCE_APP_STATE_PAUSE;
                 if (app->state != BOUNCE_GAME_STATE_MENU)
                     (void)bounce_game_apply_event(
                         app,
@@ -30251,7 +30324,8 @@ static int x11_dispatch_event(
                  * canonical_next_tick_ms is already elapsed. The deferred
                  * timer-stop itself is untouched.
                  */
-                if (was_canonical_gameplay || was_terminal_gameplay) {
+                if (was_canonical_gameplay || was_terminal_gameplay
+                    || was_paused) {
                     /*
                      * STEP G-R3-T2 -- capture before the release. This is the
                      * only other edge on which a live session is destroyed, and
@@ -30292,14 +30366,19 @@ static int x11_dispatch_event(
                      *
                      * `f.a()` is `w &= 0xFFFFFFF0` (f.java:150-152).
                      *
-                     * ONLY was_canonical_gameplay IS COVERED, and that is the Java rule rather
-                     * than a simplification. The two terminal states share this block only for
-                     * the level-release reason spelled out above; in Java the canvas is already
-                     * off the display when the level-complete and game-end forms are up, so
-                     * hideNotify did not fire on their way back to the menu, and their
-                     * `H == false` guard would have suppressed it in any case (e.java:323,
-                     * :433). Nothing extra is read to decide this: the two cases are already
-                     * distinguished by the existing `was_canonical_gameplay` sample.
+                     * ONLY was_canonical_gameplay AND was_paused ARE COVERED. The
+                     * terminal states share the surrounding block only for the
+                     * level-release reason spelled out above; in Java the canvas
+                     * is already off the display when the level-complete and
+                     * game-end forms are up, so hideNotify did not fire on their
+                     * way back to the menu, and their `H == false` guard would
+                     * have suppressed it in any case (e.java:323, :433). PAUSE has
+                     * no Java counterpart -- `P` is a native test mapping -- so
+                     * Escape out of PAUSE is a native session end and must clear
+                     * held keys (including `input.pause`) just like the gameplay
+                     * edge. Nothing extra is read to decide this: the three cases
+                     * are already distinguished by the samples taken before the
+                     * state change.
                      *
                      * WHY IT MATTERS HERE AND NOT AT ENTRY ALONE. The clear at
                      * BounceGame.java:154 (reproduced in app_begin_canonical_gameplay) covers
@@ -30314,7 +30393,7 @@ static int x11_dispatch_event(
                      * writes none, and f.w is not among the values restored at e.java:105-110)
                      * -- so the order relative to the capture is not load-bearing.
                      */
-                    if (was_canonical_gameplay)
+                    if (was_canonical_gameplay || was_paused)
                         bounce_input_reset(&app->input);
                     /*
                      * STEP 12X-I-REGRESSION-B-FIX -- Continue availability is
@@ -35819,15 +35898,20 @@ static int verify_reset_to_default(void)
     bool records_ok;
     bool theme_ok;
     bool t9_ok;
+    bool volume_ok;
     /*
      * STEP 38-RESET-FIX -- the in-memory copy and the Exit round trip below.
      */
     bool memory_cleared;
     bool exit_stays_deleted;
     bool relaunch_stays_greyed;
+    bool relaunch_volume_ok = false;
     int bad = 0;
+    /* A legal, distinctive non-default value; 0 is covered in VOLUME-ZERO. */
+    const int32_t primed_volume = 25;
     int32_t theme_after = -1;
     int32_t t9_after = -1;
+    int32_t volume_after = -1;
 
     memset(&app, 0, sizeof app);
     memcpy(root, template, sizeof template);
@@ -35859,6 +35943,8 @@ static int verify_reset_to_default(void)
     primed_ok = bounce_persistence_save(&primed) == 0
         && bounce_persistence_save_theme_index(5) == 0
         && bounce_persistence_save_t9_enabled(0) == 0
+        /* R7 -- the value that must NOT survive the reset. */
+        && bounce_persistence_save_volume(primed_volume) == 0
         && bounce_persistence_save_record3(&record) == 0;
     if (!primed_ok) {
         fprintf(stderr, "reset: could not prime the private store\n");
@@ -35914,16 +36000,19 @@ static int verify_reset_to_default(void)
         && bounce_app_flow_high_score(&app.flow) == 4321
         && bounce_app_flow_settings_applied_theme_index(&app.flow) == 5u
         && !bounce_app_flow_settings_audio_enabled(&app.flow)
-        && !bounce_app_flow_settings_t9_enabled(&app.flow);
+        && !bounce_app_flow_settings_t9_enabled(&app.flow)
+        && bounce_app_flow_settings_volume(&app.flow)
+            == (unsigned int)primed_volume;
     if (!pre_ok) {
         fprintf(stderr,
                 "reset: the flow did not adopt the primed store"
-                " (levels=%u high=%d theme=%u audio=%d t9=%d)\n",
+                " (levels=%u high=%d theme=%u audio=%d t9=%d volume=%u)\n",
                 bounce_app_flow_available_level_count(&app.flow),
                 bounce_app_flow_high_score(&app.flow),
                 bounce_app_flow_settings_applied_theme_index(&app.flow),
                 (int)bounce_app_flow_settings_audio_enabled(&app.flow),
-                (int)bounce_app_flow_settings_t9_enabled(&app.flow));
+                (int)bounce_app_flow_settings_t9_enabled(&app.flow),
+                bounce_app_flow_settings_volume(&app.flow));
         bad++;
     }
 
@@ -36159,6 +36248,20 @@ static int verify_reset_to_default(void)
                 (long)t9_after);
         bad++;
     }
+    /*
+     * R7 -- record 6 is a STORED setting too. bounce_persistence_save() above
+     * preserves it by design, so without an explicit default write the primed
+     * value survives here while every in-memory assertion already passes. Read
+     * the record, not the flow, so the two halves cannot be conflated.
+     */
+    volume_ok = bounce_persistence_load_volume(&volume_after) == 0
+        && volume_after == (int32_t)BOUNCE_AUDIO_VOLUME_DEFAULT;
+    if (!volume_ok) {
+        fprintf(stderr,
+                "reset: the volume was not reset in the store (%ld, want %u)\n",
+                (long)volume_after, (unsigned int)BOUNCE_AUDIO_VOLUME_DEFAULT);
+        bad++;
+    }
 
     /*
      * STEP 38-RESET-FIX -- AND THE IN-MEMORY COPY, WHICH IS THE HALF THAT WAS MISSING.
@@ -36268,20 +36371,33 @@ static int verify_reset_to_default(void)
                     "reset: Continue is selectable again after a relaunch\n");
             bad++;
         }
+        relaunch_volume_ok
+            = bounce_app_flow_settings_volume(&app.flow)
+                == BOUNCE_AUDIO_VOLUME_DEFAULT;
+        if (!relaunch_volume_ok) {
+            fprintf(stderr,
+                    "reset: the old volume came back after a relaunch (%u)\n",
+                    bounce_app_flow_settings_volume(&app.flow));
+            bad++;
+        }
         bounce_game_shutdown(&app);
     }
 
     if (bad == 0) {
         printf("RESET-TO-DEFAULT primed=levels9/high4321/theme5/audio-off"
-               "/keypad-off/snapshot-live back=leaves-clean confirm=restored"
+               "/keypad-off/volume%d/snapshot-live"
+               " back=leaves-clean confirm=restored"
                " record3=%s memory=%s exit_leaves_nothing_resumable=%s"
-               " relaunch=greyed"
-               " records=max_levels%d/high0 theme=0 keypad=1"
+               " relaunch=greyed/volume%s"
+               " records=max_levels%d/high0 theme=0 keypad=1 volume=%u"
                " continue=off PASS\n",
+               (int)primed_volume,
                record3_gone ? "deleted" : "PRESENT",
                memory_cleared ? "cleared" : "STALE",
                exit_stays_deleted ? "yes" : "RESUMABLE",
-               BOUNCE_DEFAULT_UNLOCKED_LEVEL_COUNT);
+               relaunch_volume_ok ? "default" : "STALE",
+               BOUNCE_DEFAULT_UNLOCKED_LEVEL_COUNT,
+               (unsigned int)BOUNCE_AUDIO_VOLUME_DEFAULT);
     }
 
 finish:

@@ -66,7 +66,7 @@ are **stale** — the code has since gained them (score wiring, boost bar, GodMo
 | G10 | **Placeholder 5×7 fonts** instead of `Font.getFont(32,0,8)` device glyphs (layout/anchors match, shapes do not) | DEVIATES | `e.java:45`; `visual_assets.c:1288,1352` |
 | G11 | **HUD dirty flag `y`** — **RESOLVED** (`b2bd3bf` revert of `2aed8d2`, then re-implemented state-only). Java `e.y` gates the HUD block over a retained offscreen buffer (`imageFullscreen`), so a skipped frame still shows the previous HUD. Native re-presents the whole 128x128 surface every frame (clearing it first), so gating on the flag blanked the band on frames no producer fired — the `2aed8d2` flicker, reverted `b2bd3bf`. The flag is now modelled as **state only**: every Java producer sets `game->hud_dirty` (load/restore, AddScore, boostTimer cadence, KillBall, 1-up), `draw_hud()` clears it (`e.java:188`), and **nothing reads it to gate drawing**. Lifecycle + output-equivalence asserted by `verify_hud_dirty_flag` (render with flag true vs false is pixel-identical, `render_divergence=0`). | RESOLVED (state-only; output-equivalent) | `f.java:223,613`, `e.java:174,188,306-307`; `game.h` (field contract), `game.c` (load/score producers), `vertical_slice.c` (`draw_hud`, `app_player_physics_continuation`, `app_kill_ball`, `app_consume_extra_life`, `verify_hud_dirty_flag`) |
 | G12 | **Timer stop deferred to tick end** on level-complete/game-over (Java stops synchronously inside tick) — same-frame observable, documented | DEVIATES (documented) | `game.c:1302-1312`, `vertical_slice.c:2826-2846` |
-| G13 | **Escape-from-PAUSE stale-runtime case** documented but not fixed; separate `input.pause` flag has no consumer (only `P` fires PAUSE) | PARTIAL | `vertical_slice.c:29817-29819` (stale-runtime note), `:29978-29990` (`P` pause/resume), `input_state.h:130-136,157,171`, `input_state.c:227-237` |
+| G13 | **Escape-from-PAUSE stale-runtime case** — **RESOLVED**: the pre-change PAUSE sample now joins the gameplay/terminal release block, so Escape from PAUSE captures and writes Record 3, resets input (including `input.pause`) and calls `app_end_canonical_gameplay()` before MENU. `input.pause` deliberately stays inert as a trigger: `P` is a native-only test mapping handled by a direct press edge, and consuming the held flag would add a new numpad-0 PAUSE action absent from Java. | RESOLVED (native extension; `CONTINUE-PUBLISH` Phase C + two mutations) | `vertical_slice.c:30236,30285,30328,30396` (fix), `:25825-25882` (regression), `:30446-30452` (`P` pause/resume), `input_state.h:130-136,157,171`, `input_state.c:227-237` |
 | G14 | Hidden **"Read RMS"/"Write RMS" debug menu rows** | NOT IMPLEMENTED (low impact) | `BounceGame.java:248-253` |
 
 ---
@@ -235,8 +235,7 @@ resolved in `f895aaf`.
 ### 3.3 Pause — wired (native extension)
 
 `P` → PAUSE event → `game.c:1269` sets `BOUNCE_GAME_STATE_PAUSED` → tick dispatch routes PAUSED to a no-op (no physics runs, `vs:5822-5833`) → pause overlay (`vs:8160+`) →
-`P` resumes (`vs:29981-29990`), which restarts the tick cadence via `app_begin_player_ticks` (`vs:5633`, called at `vs:29988`). **G13:** `input.pause` flag (`input_state.h:171`) has no consumer — `P` fires PAUSE via a temporary direct handler (`vs:29978-29980`), bypassing the flag; Escape-from-pause
-stale-runtime documented (`vs:29817-29819`). Java has no pause at all (`Bounce.java:20` stub).
+`P` resumes (`vs:30446-30452`), which restarts the tick cadence via `app_begin_player_ticks`. **G13 RESOLVED:** the flow state is sampled before the MENU event, and PAUSE now joins gameplay and the two terminal states in the capture/write/reset/release block (`vs:30236,30285,30328,30396`), so Escape from PAUSE leaves no level, runtime, player, timer or held `input.pause` behind. `input.pause` remains a diagnostic field rather than a trigger — `P` fires PAUSE through a direct press edge, and treating the held flag as a trigger would invent a numpad-0 PAUSE action Java never had. `CONTINUE-PUBLISH` Phase C asserts the whole edge; mutating the PAUSE sample or the input reset makes `make -C native/app check` fail. Java has no pause at all (`Bounce.java:20` stub).
 
 ### 3.4 Input device — IMPLEMENTED
 
@@ -266,7 +265,7 @@ Extensions: mouse UI, `Escape`, `q`, T9 controller mode.
 | 3 | G5 | ~~Un-gate `1`/`3` keys to match Java (`d=true` unconditional)~~ — **done** (2026-10-23): request unconditional, warp af-gated, latch renamed `level_reload_requested`, `verify_cheat_level_keys` proves it end to end | done |
 | 3 | G6 | ~~Fresh-install unlock count 2 → 0~~ — **decided: keep 2** (accepted deviation) | done (decision) |
 | 3 | G8 | Settle-walk side effects — **done**: runtime walks (STEP 38-S: state-write tiles 38/47-54 reported → shared producer helpers) and the constructor sub-item (level-start walk moved to the runtime-init seam with the production consumer; one walk/one consumer; entry-boundary verifies restructured to assert pre-walk at PLAYER_INITIALIZED and post-walk at RUNTIME_INITIALIZED) | done |
-| 4 | G13 | Escape-from-pause runtime case; wire `input.pause` consumer | Small |
+| 4 | G13 | ~~Escape-from-pause runtime case~~ — **done**: PAUSE joins the session-end release block; `input.pause` stays inert by design (native-only `P` edge) | done |
 | 4 | G10 | Font glyph fidelity (device font recreation) | Large, cosmetic |
 | 5 | G9, G12, G14 | Deliberate/structural deviations — document, likely accept | — |
 
@@ -277,7 +276,8 @@ BL-011 GodMode sequence → matches original Java digit-for-digit ✅ (old note 
 **Resolved in this pass:** G3 post-ball hoop-rim pass ✅ (`1ccd833`),
 G7 volume commit on slider/quit/close edges ✅ (`f895aaf`),
 G1 `K==1` live-session Continue ✅ (`0901030`),
-G11 HUD dirty flag `y` ✅ (revert `b2bd3bf`, re-implemented state-only + `verify_hud_dirty_flag`).
+G11 HUD dirty flag `y` ✅ (revert `b2bd3bf`, re-implemented state-only + `verify_hud_dirty_flag`),
+G13 Escape-from-PAUSE runtime release ✅ (`CONTINUE-PUBLISH` Phase C, two mutation controls).
 
 **Notes**
 - Old `audit/lkt-pro-parity/` compares against the *LKT Pro mod* reference; this audit compares against **BASE-001 original Java**. Differences called out there (invincibility cheat, profiling, QWERTY mapping, FPS, 156×96 buffer) are mod/platform matters, not original-source parity gaps.

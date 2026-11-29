@@ -229,7 +229,15 @@ stderr) plus an ASan/UBSan run for anything touching memory or save data.
 - **M6** — NumLock keysym promotion and the keysym-only level-skip alias are
   covered by `NUMLOCK-KEYMAP` and `G5-LEVELKEYS keypad-alias=yes
   keypad-godmode=yes` (T9 off and on in both); the mutation controls make
-  `make -C native/app check` fail.
+  `make -C native/app check` fail. The broken pointer to a never-committed
+  `reverse/KEYPAD-GODMODE-ALIAS-AUDIT.md` was replaced with the tracked M6
+  rationale and commit IDs.
+- **R7 (publication re-audit hardening)** — `app_apply_reset_to_default()`
+  now writes `BOUNCE_AUDIO_VOLUME_DEFAULT` to record 6 beside theme/T9/language.
+  The generic settings-key commit already writes it on the keyboard and pointer
+  Confirm routes, so this makes the invariant local to the reset operation
+  regardless of input route. `RESET-TO-DEFAULT` primes volume 25 and now asserts
+  both the stored record and the value after a relaunch.
 - All items from the original list are now resolved or closed as noise:
   C1/C2, H1–H3, M1–M5 and L1–L10. A fresh ASan+UBSan `--check` build is clean
   (rc=0, empty stderr), as is a ThreadSanitizer `audio_player_check` run.
