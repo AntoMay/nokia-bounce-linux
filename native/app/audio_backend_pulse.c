@@ -97,9 +97,17 @@ static void bounce_audio_pulse_clear_error(BounceAudioPulseState *state)
 
 typedef struct BouncePulseSinkMatch {
     uint32_t index;
+    uint32_t sink_index;
     unsigned int channels;
     int found;
 } BouncePulseSinkMatch;
+
+/* A named sink must exist, and the new stream must actually land on it. */
+typedef struct BouncePulseSinkByName {
+    const char *name;
+    uint32_t index;
+    int found;
+} BouncePulseSinkByName;
 
 static void bounce_audio_pulse_sink_info_cb(pa_context *context,
                                             const pa_sink_input_info *info,
@@ -131,7 +139,26 @@ static void bounce_audio_pulse_sink_info_cb(pa_context *context,
         return;
     }
     match->index = info->index;
+    match->sink_index = info->sink;
     match->channels = info->volume.channels;
+    match->found = 1;
+}
+
+static void bounce_audio_pulse_sink_by_name_cb(pa_context *context,
+                                               const pa_sink_info *info,
+                                               int eol, void *userdata)
+{
+    BouncePulseSinkByName *match = (BouncePulseSinkByName *)userdata;
+
+    (void)context;
+    if (eol != 0 || info == NULL || match == NULL || match->found
+        || match->name == NULL || info->name == NULL) {
+        return;
+    }
+    if (strcmp(info->name, match->name) != 0) {
+        return;
+    }
+    match->index = info->index;
     match->found = 1;
 }
 
@@ -199,6 +226,87 @@ static void bounce_audio_pulse_state_cb(pa_context *context, void *userdata)
         || state == PA_CONTEXT_TERMINATED) {
         *settled = 1;
     }
+}
+
+/*
+ * An explicit sink ID is a promise, not a hint. Some Pulse-compatible servers
+ * accept pa_simple_new() with an unknown device and silently connect the stream
+ * to their default sink; that would leave the UI showing a device that is not
+ * carrying the audio. Ask the server for the named sink, then ask it which sink
+ * our stream actually landed on. Both queries are short-lived and bounded.
+ */
+static int bounce_audio_pulse_stream_on_named_sink(const char *name)
+{
+    pa_mainloop *loop;
+    pa_mainloop_api *api;
+    pa_context *context;
+    pa_operation *operation;
+    BouncePulseSinkByName named;
+    BouncePulseSinkMatch match;
+    int attempt;
+    int settled = 0;
+    int verified = 0;
+
+    if (name == NULL || name[0] == '\0') {
+        return 1; /* System Default: anything the server chooses is correct. */
+    }
+    loop = pa_mainloop_new();
+    if (loop == NULL) {
+        return 0;
+    }
+    api = pa_mainloop_get_api(loop);
+    context = pa_context_new(api, "Nokia Bounce Linux device check");
+    if (context == NULL) {
+        pa_mainloop_free(loop);
+        return 0;
+    }
+    pa_context_set_state_callback(context, bounce_audio_pulse_state_cb,
+                                  &settled);
+    if (pa_context_connect(context, NULL, PA_CONTEXT_NOFLAGS, NULL) < 0) {
+        goto cleanup;
+    }
+    (void)bounce_audio_pulse_wait(loop, NULL, &settled);
+    if (pa_context_get_state(context) != PA_CONTEXT_READY) {
+        goto cleanup;
+    }
+
+    memset(&named, 0, sizeof(named));
+    named.name = name;
+    operation = pa_context_get_sink_info_list(
+        context, bounce_audio_pulse_sink_by_name_cb, &named);
+    if (operation == NULL) {
+        goto cleanup;
+    }
+    (void)bounce_audio_pulse_wait(loop, operation, NULL);
+    pa_operation_unref(operation);
+    if (!named.found) {
+        goto cleanup; /* The chosen sink does not exist on this server. */
+    }
+
+    memset(&match, 0, sizeof(match));
+    for (attempt = 0; attempt < 20 && !match.found; ++attempt) {
+        operation = pa_context_get_sink_input_info_list(
+            context, bounce_audio_pulse_sink_info_cb, &match);
+        if (operation == NULL) {
+            goto cleanup;
+        }
+        (void)bounce_audio_pulse_wait(loop, operation, NULL);
+        pa_operation_unref(operation);
+        if (match.found) {
+            break;
+        }
+        if (pa_mainloop_prepare(loop, 50000) >= 0) {
+            (void)pa_mainloop_poll(loop);
+            (void)pa_mainloop_dispatch(loop);
+        }
+    }
+    verified = match.found && match.sink_index == named.index;
+
+cleanup:
+    pa_context_disconnect(context);
+    pa_context_unref(context);
+    pa_mainloop_free(loop);
+    return verified;
 }
 
 static int bounce_audio_pulse_apply_sink_volume(unsigned int volume)
@@ -375,6 +483,13 @@ static BounceAudioBackendStatus bounce_audio_pulse_open(
                                   NULL, NULL, &pulse_error);
     if (state->stream == NULL) {
         bounce_audio_pulse_error(state, "pa_simple_new failed", pulse_error);
+        return BOUNCE_AUDIO_BACKEND_ERR_OPEN;
+    }
+
+    if (!bounce_audio_pulse_stream_on_named_sink(state->device)) {
+        pa_simple_free(state->stream);
+        state->stream = NULL;
+        bounce_audio_pulse_error(state, "requested sink was not used", 0);
         return BOUNCE_AUDIO_BACKEND_ERR_OPEN;
     }
 

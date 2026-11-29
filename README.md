@@ -112,60 +112,55 @@ asset paths relative to it:
 ./native/app/bounce_vertical_slice
 ```
 
-### Audio backend
+### Audio backend and settings
 
-The native player decodes the original `sounds/*.ott` events and writes PCM to
-the selected backend. The backend choice is explicit:
+The Audio page has exactly two player-facing settings: **Game Volume** (0–100 %,
+default 100, live, hard mute at 0) and **Output Device** (System Default plus
+devices enumerated from the running PulseAudio-compatible server and ALSA name
+hints). There is intentionally no backend, sample-rate, channel, buffer,
+music/SFX split or equaliser control. No SDL is used.
 
 ```
-./native/app/bounce_vertical_slice --audio-backend=auto      # ALSA; no fallback (default)
+./native/app/bounce_vertical_slice --audio-backend=auto      # default: desktop server, then ALSA
 ./native/app/bounce_vertical_slice --audio-backend=alsa      # force ALSA
 ./native/app/bounce_vertical_slice --audio-backend=null      # silent backend, no device
-./native/app/bounce_vertical_slice --audio-backend=pipewire  # desktop default sink
-./native/app/bounce_vertical_slice --audio-device=plughw:1,0
+./native/app/bounce_vertical_slice --audio-backend=pipewire  # force desktop default sink
+./native/app/bounce_vertical_slice --audio-device=plughw:1,0 # diagnostic override
 ```
 
-**Vendor/device auto-recommendation (Linux).** With no `--audio-device`, the game
-reads playback stream information the kernel already publishes
-(`/proc/asound/cardN/pcmMp/info` and `/sys/class/sound/cardN/device/vendor`) and
-suggests one PCM, e.g. `audio: vendor recommendation plughw:2,0 (ALC897 Analog,
-vendor 0x10ec)`. Analogue, headphone, speaker and USB streams rank above HDMI /
-DisplayPort / S/PDIF; loopback and virtual streams are rejected. PCI/USB vendor
-IDs from a known audio-silicon maker add a small bonus but never demote a device.
-This is a **recommendation, not a probe or a fallback**: nothing is opened to
-test it, no second device is tried if it fails, and `--audio-device=NAME` always
-wins verbatim. If no stream is found, ALSA's own `default` is used as before.
-`--audio-backend=null` never scans. Ranking is covered by
-`make -C native/app check-audio-device-recommend`, which uses a synthetic
-kernel tree and opens no device.
+`auto` prefers a reachable desktop audio server (PipeWire through its
+PulseAudio-compatible socket) and falls back to ALSA only when that server is
+unavailable or refuses the stream. If both fail, audio init fails cleanly and
+the game keeps running without sound; Null is never an automatic fallback. The
+CLI flags are diagnostic overrides for one process and do not rewrite the saved
+device. Without `--audio-device`, ALSA still uses the kernel-facing
+vendor/device recommendation when it is the fallback path; the ranking is
+covered by `make -C native/app check-audio-device-recommend` and opens nothing.
 
-**PipeWire / desktop routing.** `--audio-backend=pipewire` connects through
-`libpulse-simple` to PipeWire's PulseAudio-compatible server and plays into the
-session's **default sink** — the same one Brave uses. That is the route to pick
-when a desktop capture tool such as SoundPush records the sink monitor; direct
-ALSA output (`auto`/`alsa`) bypasses that monitor. With no `--audio-device` the
-backend uses the default sink; a named device is interpreted as a **Pulse sink
-name**, never as an ALSA `plughw:` name, so the vendor recommender is skipped for
-this backend. PipeWire is an explicit opt-in, not a fallback from a failed ALSA
-open, and a failed connection is reported rather than redirected. The build is
-optional: if `pkg-config libpulse-simple` is absent the game still builds and
-this backend reports unavailable. Cover: `make -C native/app
-check-audio-backend-pulse` (state machine only, no sample written); the routing
-itself is verified live with `pactl` while the game runs.
+**Output Device.** Enumeration asks the desktop server for its sink list and
+ALSA for PCM name hints; it opens no playback stream and writes no host
+configuration. Choices get stable, namespaced IDs (`pulse:` or `alsa:`), so ALSA
+PCM names containing colons cannot be confused with Pulse sink names. System
+Default is the empty ID, stored as record 8. For an explicit `pulse:` sink the
+backend confirms the named sink exists and that the new stream really landed on
+it; some servers otherwise accept an unknown device and silently use their
+default. An unavailable device falls back to System Default for the session but
+keeps its saved ID for a later restart.
+Coverage: `make -C native/app check-audio-device-enum` (names and parsing only);
+actual playback routing is verified live with `pactl`, not asserted by `--check`.
 
-**Volume.** The Audio page's slider (0–100, step 5, mouse or LEFT/RIGHT) mirrors
-to this backend's desktop sink-input slider, so the game and the system mixer
-show the same value; when the mirror succeeds the mixer is the only gain stage,
-and the software-gain fallback (including hard mute at 0) stays in force if it
-does not. Moving the slider commits record 6 on the change, and pressing BACK
-out of the Audio page commits whatever it shows. That write is a record-6-only
-read-modify-write: records 1/2/3 (Continue/New Game progress) and 4/5/7 are
-carried across unchanged.
+**Game Volume.** The slider (0–100, step 5, mouse or LEFT/RIGHT) mirrors to the
+desktop sink-input slider when that path is active; then the mixer is the only
+gain stage. If the mirror fails, the software gain — including hard mute at 0 —
+stays in force, so there is never double gain. Moving the slider commits record
+6 and leaving the Audio page commits whatever it shows. Both writers carry
+records 1/2/3 (progress), 4 (theme), 5 (keypad) and 7 (language) across
+unchanged; record 8 is carried by every writer too.
 
-`auto` and `alsa` fail audio init cleanly when the selected device cannot be
-opened; the game keeps running without sound. `null` is selected only when
-asked for by name (tests and headless runs), never as an automatic fallback.
-The two flags are independent: a device name is ignored by the `null` backend.
+The build is optional for both libraries: without ALSA or `libpulse-simple` the
+game still builds and the corresponding backend reports unavailable. Cover:
+`make -C native/app check-audio-backend-pulse` (state machine only), plus the
+`check-audio-*` targets listed in `native/app/Makefile`.
 
 ## Where the save lives
 

@@ -62,6 +62,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -172,6 +173,20 @@ typedef struct BouncePersistenceRecords {
  * the theme loader's "absent arrives as the default" contract.
  */
 #define BOUNCE_PERSISTENCE_RECORD_LANGUAGE 7u
+
+
+/*
+ * AUDIO SETTINGS -- NATIVE ADDITION. The chosen output device, as record 8 of
+ * the SAME container. The payload is the stable namespaced identifier emitted
+ * by audio_device_enum.h (for example "pulse:alsa_output.pci..."). The empty
+ * string is System Default and is a legal STORED value.
+ *
+ * ABSENT AND INVALID BOTH MEAN SYSTEM DEFAULT. A corrupt or over-long payload
+ * must never stop startup, and a device that is momentarily unavailable must
+ * never cause the stored preference to be deleted.
+ */
+#define BOUNCE_PERSISTENCE_RECORD_OUTPUT_DEVICE 8u
+#define BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX 128u
 
 
 /*
@@ -465,6 +480,18 @@ int bounce_persistence_load_language(int32_t *out_index, bool *out_present);
  * volume or snapshot.
  */
 int bounce_persistence_save_language(int32_t index);
+
+/*
+ * AUDIO SETTINGS -- read record 8. Always returns 0 for a NULL-checked caller:
+ * absent, invalid and System Default all answer the empty string.
+ */
+int bounce_persistence_load_output_device(char *out, size_t capacity);
+
+/*
+ * AUDIO SETTINGS -- write record 8, preserving records 1..7. A NULL or empty
+ * ID writes the System Default choice; an over-long ID is rejected.
+ */
+int bounce_persistence_save_output_device(const char *id);
 
 
 /*

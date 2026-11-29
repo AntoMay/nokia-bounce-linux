@@ -2817,6 +2817,8 @@ static void app_apply_reset_to_default(BounceApp *app)
      * an absent record, and this write makes both cases become the default.
      */
     (void)bounce_persistence_save_volume((int32_t)BOUNCE_AUDIO_VOLUME_DEFAULT);
+    /* AUDIO SETTINGS -- System Default is the documented fresh-install choice. */
+    (void)bounce_persistence_save_output_device("");
     /* G4 -- the language returns to the default English, store-side. The flow
      * half is bounce_app_flow_reset_to_default(), which already resets
      * applied_language_index to BOUNCE_DEFAULT_LANGUAGE_INDEX. */
@@ -2850,6 +2852,55 @@ static void app_persist_volume(BounceApp *app)
         return;
     (void)bounce_persistence_save_volume(
         (int32_t)bounce_app_flow_settings_volume(&app->flow));
+}
+
+/*
+ * AUDIO SETTINGS -- apply one committed output-device row.
+ *
+ * The stable ID is namespaced, so raw ALSA PCM names and Pulse sink names cannot
+ * be confused. If the device refuses to open, the player falls straight back to
+ * System Default but the stored ID is NOT deleted: a device may be unplugged
+ * for a session and still be the player's preference when it returns.
+ */
+static void app_apply_output_device(BounceApp *app,
+                                    BounceAudioPlayer *player,
+                                    unsigned int index)
+{
+    const char *id;
+    char raw[BOUNCE_AUDIO_OUTPUT_DEVICE_ID_MAX];
+    int use_pulse = 0;
+    BounceAudioPlayerBackend backend;
+
+    if (app == NULL)
+        return;
+    id = bounce_app_flow_settings_output_device_id(&app->flow, index);
+    if (bounce_audio_output_device_parse(id, raw, sizeof raw, &use_pulse) != 0) {
+        return; /* An invalid ID is never handed to a backend. */
+    }
+    if (raw[0] == '\0') {
+        backend = BOUNCE_AUDIO_PLAYER_BACKEND_AUTO;
+    } else {
+        backend = use_pulse ? BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE
+                            : BOUNCE_AUDIO_PLAYER_BACKEND_ALSA;
+    }
+    if (player == NULL)
+        return; /* The preference is still persisted by the caller. */
+    if (bounce_audio_player_set_output_device(player, backend, raw)) {
+        return;
+    }
+    /* Unavailable now: keep the stored ID, but make the session usable. */
+    fprintf(stderr, "audio: output device unavailable; using System Default\n");
+    (void)bounce_audio_player_set_output_device(
+        player, BOUNCE_AUDIO_PLAYER_BACKEND_AUTO, NULL);
+}
+
+/* Persist exactly the row the player just applied. */
+static void app_persist_output_device(BounceApp *app, unsigned int index)
+{
+    if (app == NULL)
+        return;
+    (void)bounce_persistence_save_output_device(
+        bounce_app_flow_settings_output_device_id(&app->flow, index));
 }
 
 /*
@@ -22512,7 +22563,7 @@ static int verify_native_extension_ui(void)
 
     /*
      * STEP 34-F-K -- the Audio ON/OFF setting, plus BL-004's volume row. A fresh
-     * flow is ON; the page has THREE rows, ON, OFF and VOLUME; moving the highlight
+     * flow is ON; the page has FOUR rows, ON, OFF, VOLUME and OUTPUT DEVICE; moving the highlight
      * does not change the applied value; SELECT applies ON or OFF and nothing else;
      * and ON is restored by selecting row 0 again. The value is not persisted, so
      * re-entering Settings keeps it (reset_settings_navigation) while a fresh launch
@@ -22528,6 +22579,8 @@ static int verify_native_extension_ui(void)
     if (bounce_app_flow_settings_list_count(&flow)
             != BOUNCE_SETTINGS_AUDIO_VALUE_COUNT
         || BOUNCE_SETTINGS_AUDIO_ROW_VOLUME
+            != BOUNCE_SETTINGS_AUDIO_VALUE_COUNT - 2u
+        || BOUNCE_SETTINGS_AUDIO_ROW_OUTPUT_DEVICE
             != BOUNCE_SETTINGS_AUDIO_VALUE_COUNT - 1u
         || !bounce_app_flow_settings_audio_enabled(&flow)
         || bounce_app_flow_settings_selected_index(&flow)
@@ -23249,6 +23302,102 @@ static int app_wait_for_played(
         (void)nanosleep(&nap, NULL);
         waited += 2u;
     }
+}
+
+/*
+ * AUDIO SETTINGS -- the Output Device row and its persisted ID.
+ *
+ * This exercises the whole portable seam: enumeration-shaped list -> keyboard
+ * highlight -> SELECT -> one-shot apply flag -> stable ID round-trip in record
+ * 8. It deliberately does NOT claim a backend or a physical device works; the
+ * live Pulse/ALSA routes are checked outside --check, against a real server.
+ */
+static int verify_output_device_settings(void)
+{
+    BounceAppFlow flow;
+    BounceAudioOutputDeviceList list;
+    char id[BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX + 1u];
+    char raw[BOUNCE_AUDIO_OUTPUT_DEVICE_ID_MAX];
+    int use_pulse = -1;
+    int bad = 0;
+
+    (void)printf("OUTPUT-DEVICE settings list -> SELECT -> record 8\n");
+
+    bounce_app_flow_init(&flow);
+    memset(&list, 0, sizeof list);
+    list.count = 3u;
+    list.items[0].id[0] = '\0';
+    (void)snprintf(list.items[0].label, sizeof list.items[0].label,
+                   "System Default");
+    (void)snprintf(list.items[1].id, sizeof list.items[1].id,
+                   "pulse:test-sink");
+    (void)snprintf(list.items[1].label, sizeof list.items[1].label, "Desktop");
+    (void)snprintf(list.items[2].id, sizeof list.items[2].id,
+                   "alsa:plughw:9,9");
+    (void)snprintf(list.items[2].label, sizeof list.items[2].label, "PCM");
+
+    bounce_app_flow_settings_set_output_devices(&flow, &list);
+    if (flow.settings.output_devices.count != 3u
+        || bounce_app_flow_settings_applied_output_device_index(&flow) != 0u) {
+        ++bad;
+    }
+    flow.state = BOUNCE_APP_STATE_SETTINGS;
+    flow.settings.page = BOUNCE_SETTINGS_PAGE_AUDIO;
+    flow.settings.selected_index = BOUNCE_SETTINGS_AUDIO_ROW_OUTPUT_DEVICE;
+
+    if (bounce_ui_shell_handle_press(&flow, BOUNCE_UI_INPUT_RIGHT) != 0
+        || bounce_app_flow_settings_output_device_index_current(&flow) != 1u
+        || flow.settings.selected_index
+            != BOUNCE_SETTINGS_AUDIO_ROW_OUTPUT_DEVICE) {
+        ++bad; /* the device highlight moved, the page row did not */
+    }
+    if (bounce_ui_shell_handle_press(&flow, BOUNCE_UI_INPUT_LEFT) != 0
+        || bounce_app_flow_settings_output_device_index_current(&flow) != 0u) {
+        ++bad;
+    }
+    flow.settings.output_device_index = 2u;
+    if (bounce_app_flow_settings_select(&flow) != 0
+        || bounce_app_flow_settings_applied_output_device_index(&flow) != 2u
+        || !bounce_app_flow_consume_output_device_change(&flow)
+        || bounce_app_flow_consume_output_device_change(&flow)) {
+        ++bad;
+    }
+    if (strcmp(bounce_app_flow_settings_output_device_id(&flow, 2u),
+               "alsa:plughw:9,9") != 0) {
+        ++bad;
+    }
+    if (bounce_audio_output_device_parse("pulse:test-sink", raw, sizeof raw,
+                                         &use_pulse) != 0
+        || use_pulse != 1 || strcmp(raw, "test-sink") != 0) {
+        ++bad;
+    }
+    if (bounce_audio_output_device_parse("alsa:plughw:9,9", raw, sizeof raw,
+                                         &use_pulse) != 0
+        || use_pulse != 0 || strcmp(raw, "plughw:9,9") != 0) {
+        ++bad;
+    }
+    if (bounce_audio_output_device_parse("test-sink", raw, sizeof raw,
+                                         &use_pulse) == 0) {
+        ++bad; /* an un-namespaced ID must never reach a backend */
+    }
+    if (bounce_persistence_save_output_device("alsa:plughw:9,9") != 0
+        || bounce_persistence_load_output_device(id, sizeof id) != 0
+        || strcmp(id, "alsa:plughw:9,9") != 0
+        || bounce_persistence_save_volume(40) != 0
+        || bounce_persistence_load_output_device(id, sizeof id) != 0
+        || strcmp(id, "alsa:plughw:9,9") != 0) {
+        ++bad; /* other writers must not drop record 8 */
+    }
+    if (bounce_persistence_save_output_device("") != 0
+        || bounce_persistence_load_output_device(id, sizeof id) != 0
+        || id[0] != '\0') {
+        ++bad;
+    }
+
+    (void)printf("OUTPUT-DEVICE select=%s namespaced_ids=%s record8=%s %s\n",
+                 bad == 0 ? "PASS" : "FAIL", bad == 0 ? "PASS" : "FAIL",
+                 bad == 0 ? "PASS" : "FAIL", bad == 0 ? "PASS" : "FAIL");
+    return bad == 0 ? 0 : -1;
 }
 
 /*
@@ -40564,6 +40713,10 @@ int main(int argc, char **argv)
             "volume slider pointer verification failed\n");
         goto cleanup;
     }
+    if (verify_output_device_settings() != 0) {
+        fprintf(stderr, "output device settings verification failed\n");
+        goto cleanup;
+    }
     if (verify_native_extension_ui() != 0) {
         fprintf(
             stderr,
@@ -40877,6 +41030,30 @@ int main(int argc, char **argv)
      * already put the fresh-install values in place.
      */
     app_restore_persisted_settings(&app);
+    /*
+     * AUDIO SETTINGS -- enumerate once, on the live path only. Enumeration asks
+     * the desktop server and ALSA for names; it opens no playback stream and
+     * writes no host configuration. --check deliberately keeps a one-entry
+     * (System Default) list so it stays deterministic on any host.
+     */
+    if (!check_only) {
+        BounceAudioOutputDeviceList devices;
+
+        if (bounce_audio_output_devices_enumerate(&devices) == 0) {
+            bounce_app_flow_settings_set_output_devices(&app.flow, &devices);
+            {
+                char stored[BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX + 1u];
+                unsigned int index;
+
+                (void)bounce_persistence_load_output_device(
+                    stored, sizeof stored);
+                index = bounce_app_flow_settings_output_device_index(
+                    &app.flow, stored);
+                app.flow.settings.output_device_index = index;
+                app.flow.settings.applied_output_device_index = index;
+            }
+        }
+    }
     if (app_begin_ui_ticks(&app) != 0) {
         fprintf(stderr, "UI tick initialization failed\n");
         goto cleanup;
@@ -41125,6 +41302,18 @@ int main(int argc, char **argv)
             if (bounce_app_flow_settings_audio_enabled(&app.flow))
                 (void)bounce_audio_player_attach_sink(audio_player);
             /*
+             * AUDIO SETTINGS -- with no explicit CLI override, the stored device
+             * wins. An explicit `--audio-backend` or `--audio-device` remains a
+             * diagnostic override for this process and is not rewritten.
+             */
+            if (!check_only && audio_backend == BOUNCE_AUDIO_PLAYER_BACKEND_AUTO
+                && audio_device_name == NULL) {
+                app_apply_output_device(
+                    &app, audio_player,
+                    bounce_app_flow_settings_applied_output_device_index(
+                        &app.flow));
+            }
+            /*
              * BL-004 PARITY FIX -- the persisted volume goes in BEFORE the first
              * sound, not on the first frame of the loop. Without this the player
              * would render its opening samples at full gain and the setting would
@@ -41204,7 +41393,23 @@ int main(int argc, char **argv)
          * app_sync_audio_volume() is what makes that free when nothing moved.
          */
         app_sync_audio_volume(audio_player, &app.flow, &audio_volume_applied);
-        if (x11_process_events(&x11_context, &app) != 0
+        {
+            int input_failed = x11_process_events(&x11_context, &app);
+
+            /*
+             * AUDIO SETTINGS -- commit the edge that was just confirmed. The
+             * flow's one-shot flag covers keyboard and pointer SELECT as well as
+             * Reset-to-Default, so no input path can forget to apply a device.
+             */
+            if (!input_failed
+                && bounce_app_flow_consume_output_device_change(&app.flow)) {
+                const unsigned int index
+                    = bounce_app_flow_settings_applied_output_device_index(
+                        &app.flow);
+                app_persist_output_device(&app, index);
+                app_apply_output_device(&app, audio_player, index);
+            }
+            if (input_failed != 0
             || app_update_ui(&app) != 0
             || app_update_production_game(&app) != 0
             || app_live_status_report(
@@ -41215,6 +41420,7 @@ int main(int argc, char **argv)
             || bounce_presentation_present(presentation) != 0) {
             x11_context.failed = 1;
             break;
+        }
         }
         /*
          * STEP 13E -- one observation per rendered frame, AFTER the tick and the

@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 
 static void bounce_app_flow_reset_menu(BounceMenuState *menu)
 {
@@ -72,6 +73,11 @@ static void bounce_app_flow_reset_settings(BounceSettingsState *settings)
     settings->audio_enabled = true;
     /* BL-004. Default 100: matches the reference mod's mVolume = 100. */
     settings->volume = BOUNCE_AUDIO_VOLUME_DEFAULT;
+    /* AUDIO SETTINGS: System Default, with no live list until the app fills it. */
+    memset(&settings->output_devices, 0, sizeof settings->output_devices);
+    settings->output_device_index = 0u;
+    settings->applied_output_device_index = 0u;
+    settings->output_device_change_pending = false;
     /* NATIVE ADDITION: the keypad is off until a player asks for it. */
     /*
      * STEP 38-RESET. ON, not off -- the keypad default is a product decision, and
@@ -107,6 +113,9 @@ static void bounce_app_flow_reset_settings_navigation(
     unsigned int applied_theme;
     bool audio_enabled;
     bool t9_input_enabled;
+    BounceAudioOutputDeviceList output_devices;
+    unsigned int output_device;
+    unsigned int applied_output_device;
 
     if (settings == NULL)
         return;
@@ -114,11 +123,18 @@ static void bounce_app_flow_reset_settings_navigation(
     applied_theme = settings->applied_theme_index;
     audio_enabled = settings->audio_enabled;
     t9_input_enabled = settings->t9_input_enabled;
+    output_devices = settings->output_devices;
+    output_device = settings->output_device_index;
+    applied_output_device = settings->applied_output_device_index;
     bounce_app_flow_reset_settings(settings);
     settings->applied_language_index = applied;
     settings->applied_theme_index = applied_theme;
     settings->audio_enabled = audio_enabled;
     settings->t9_input_enabled = t9_input_enabled;
+    /* An output choice is like the theme: navigating away must not undo it. */
+    settings->output_devices = output_devices;
+    settings->output_device_index = output_device;
+    settings->applied_output_device_index = applied_output_device;
 }
 
 static void bounce_app_flow_reset_gameplay_entry(BounceGameplayEntry *entry)
@@ -750,9 +766,8 @@ unsigned int bounce_app_flow_settings_list_count(const BounceAppFlow *flow)
     if (flow->settings.page == BOUNCE_SETTINGS_PAGE_THEME)
         return BOUNCE_UI_THEME_COUNT;
     /*
-     * STEP 34-F-K. The Audio page is no longer a read-only fact page: it has
-     * exactly three rows, ON, OFF and VOLUME. It is still a single setting with no
-     * device row, no mute and no test control.
+     * The Audio page has ON, OFF, Game Volume and Output Device. It is still a
+     * native addition: no backend, sample-rate, channel or mixing controls.
      */
     if (flow->settings.page == BOUNCE_SETTINGS_PAGE_AUDIO)
         return BOUNCE_SETTINGS_AUDIO_VALUE_COUNT;
@@ -770,6 +785,94 @@ unsigned int bounce_app_flow_settings_list_count(const BounceAppFlow *flow)
     if (flow->settings.page == BOUNCE_SETTINGS_PAGE_RESET)
         return BOUNCE_SETTINGS_RESET_VALUE_COUNT;
     return 0u;
+}
+
+bool bounce_app_flow_consume_output_device_change(BounceAppFlow *flow)
+{
+    bool pending;
+
+    if (flow == NULL)
+        return false;
+    pending = flow->settings.output_device_change_pending;
+    flow->settings.output_device_change_pending = false;
+    return pending;
+}
+
+void bounce_app_flow_settings_set_output_devices(
+    BounceAppFlow *flow, const BounceAudioOutputDeviceList *list)
+{
+    if (flow == NULL)
+        return;
+    memset(&flow->settings.output_devices, 0,
+           sizeof flow->settings.output_devices);
+    if (list == NULL || list->count == 0u)
+        return;
+    flow->settings.output_devices = *list;
+    if (flow->settings.output_device_index
+        >= flow->settings.output_devices.count) {
+        flow->settings.output_device_index = 0u;
+    }
+    if (flow->settings.applied_output_device_index
+        >= flow->settings.output_devices.count) {
+        flow->settings.applied_output_device_index = 0u;
+    }
+}
+
+unsigned int bounce_app_flow_settings_output_device_index(
+    const BounceAppFlow *flow, const char *id)
+{
+    size_t i;
+
+    if (flow == NULL || id == NULL)
+        return 0u;
+    for (i = 0u; i < flow->settings.output_devices.count; ++i) {
+        if (strcmp(flow->settings.output_devices.items[i].id, id) == 0) {
+            return (unsigned int)i;
+        }
+    }
+    return 0u; /* absent, corrupt or unavailable: System Default */
+}
+
+int bounce_app_flow_settings_output_device_apply(BounceAppFlow *flow,
+                                                 unsigned int index)
+{
+    if (flow == NULL || index >= flow->settings.output_devices.count)
+        return -1;
+    flow->settings.applied_output_device_index = index;
+    flow->settings.output_device_change_pending = true;
+    return 0;
+}
+
+unsigned int bounce_app_flow_settings_output_device_index_current(
+    const BounceAppFlow *flow)
+{
+    if (flow == NULL)
+        return 0u;
+    return flow->settings.output_device_index;
+}
+
+unsigned int bounce_app_flow_settings_applied_output_device_index(
+    const BounceAppFlow *flow)
+{
+    if (flow == NULL)
+        return 0u;
+    return flow->settings.applied_output_device_index;
+}
+
+const char *bounce_app_flow_settings_output_device_id(
+    const BounceAppFlow *flow, unsigned int index)
+{
+    if (flow == NULL || index >= flow->settings.output_devices.count)
+        return "";
+    return flow->settings.output_devices.items[index].id;
+}
+
+const char *bounce_app_flow_settings_output_device_label(
+    const BounceAppFlow *flow, unsigned int index)
+{
+    if (flow == NULL || index >= flow->settings.output_devices.count)
+        return "System Default";
+    return flow->settings.output_devices.items[index].label;
 }
 
 const char *bounce_app_flow_language_resource_name(unsigned int index)
@@ -851,6 +954,8 @@ int bounce_app_flow_reset_to_default(BounceAppFlow *flow)
     flow->settings.theme_index = 0u;
     flow->settings.audio_enabled = BOUNCE_DEFAULT_AUDIO_ENABLED;
     flow->settings.volume = BOUNCE_AUDIO_VOLUME_DEFAULT;
+    flow->settings.applied_output_device_index = 0u;
+    flow->settings.output_device_change_pending = true;
     flow->settings.t9_input_enabled = BOUNCE_DEFAULT_T9_INPUT_ENABLED;
     flow->settings.applied_language_index = BOUNCE_DEFAULT_LANGUAGE_INDEX;
     flow->settings.language_index = 0u;
@@ -935,6 +1040,16 @@ int bounce_app_flow_settings_select(BounceAppFlow *flow)
             return -1;
         if (flow->settings.selected_index == BOUNCE_SETTINGS_AUDIO_ROW_VOLUME)
             return 0;
+        /*
+         * AUDIO SETTINGS -- the device row is a choice list: the highlight is
+         * an index into the live list, and SELECT applies it. LEFT/RIGHT in the
+         * shell move the highlight; no device is opened until this confirmation.
+         */
+        if (flow->settings.selected_index
+            == BOUNCE_SETTINGS_AUDIO_ROW_OUTPUT_DEVICE) {
+            return bounce_app_flow_settings_output_device_apply(
+                flow, flow->settings.output_device_index);
+        }
         flow->settings.audio_enabled
             = (flow->settings.selected_index == BOUNCE_SETTINGS_AUDIO_ROW_ON);
         return 0;

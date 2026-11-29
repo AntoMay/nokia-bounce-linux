@@ -89,6 +89,15 @@ struct BounceAudioPlayer {
      */
     _Atomic int pulse_sink_controls_gain;
     BounceAudioPlayerBackend requested;
+    /*
+     * AUDIO SETTINGS -- owned copies. `resource_root` is needed again on a
+     * device switch; `fallback_device` is the CLI/vendor ALSA name used by
+     * AUTO only when no desktop server exists. `selected_device` is the raw
+     * sink/PCM name from the user's namespaced ID, empty for System Default.
+     */
+    char resource_root[512];
+    char fallback_device[128];
+    char selected_device[128];
 
     BounceAudioBackend backend;
     BounceAudioNullState *null_state; /* owned, NULL unless Null */
@@ -153,116 +162,145 @@ void bounce_audio_player_default_config(BounceAudioPlayerConfig *out)
 }
 
 /* -------------------------------------------------------------------------
- * Backend selection. AUTO never falls back; a failure means "no audio".
+ * Backend selection. AUTO prefers the desktop audio server and falls back to
+ * ALSA; explicit PIPEWIRE/ALSA/NULL requests are honoured exactly.
  * ------------------------------------------------------------------------- */
 
-static int bounce_audio_player_open_backend(BounceAudioPlayer *player,
-                                            const char *device_name)
+static int bounce_audio_player_copy_string(char *dst, size_t capacity,
+                                           const char *src)
+{
+    if (capacity == 0u) {
+        return 0;
+    }
+    dst[0] = '\0';
+    if (src == NULL) {
+        return 1;
+    }
+    if (snprintf(dst, capacity, "%s", src) < 0 || strlen(src) >= capacity) {
+        return 0;
+    }
+    return 1;
+}
+
+static int bounce_audio_player_open_alsa(BounceAudioPlayer *player,
+                                         const char *device_name)
 {
 #if BOUNCE_AUDIO_HAVE_ALSA
-    int want_alsa = (player->requested == BOUNCE_AUDIO_PLAYER_BACKEND_ALSA)
-                 || (player->requested == BOUNCE_AUDIO_PLAYER_BACKEND_AUTO);
-#else
-    int want_alsa = 0;
-#endif
-
-    if (want_alsa) {
-#if BOUNCE_AUDIO_HAVE_ALSA
-        player->alsa_state =
-            (BounceAudioAlsaState *)calloc(1u, sizeof(*player->alsa_state));
-        if (player->alsa_state == NULL) {
-            return 0;
-        }
-        if (bounce_audio_backend_alsa_init(&player->backend, player->alsa_state,
-                                           device_name)
-            != BOUNCE_AUDIO_BACKEND_OK) {
-            /* The state is still owned by the player; the caller's teardown
-             * frees it. Freeing it here as well would double free. */
-            return 0;
-        }
-        if (player->backend.open(&player->backend, &player->format, device_name)
-            != BOUNCE_AUDIO_BACKEND_OK) {
-            /* Reported, never worked around: no silent substitution. Teardown
-             * closes whatever the failed open may have left, then frees. */
-            return 0;
-        }
-        (void)snprintf(player->backend_name, sizeof(player->backend_name),
-                       "alsa");
-        return 1;
-#else
-        /*
-         * Built without ALSA. AUTO and ALSA are BOTH reported as unavailable
-         * here, and neither is quietly turned into a Null backend: doing that
-         * would hide a real absence behind a fake device. The caller gets NULL
-         * and carries on with audio off.
-         */
-        (void)device_name;
+    player->alsa_state =
+        (BounceAudioAlsaState *)calloc(1u, sizeof(*player->alsa_state));
+    if (player->alsa_state == NULL) {
         return 0;
-#endif
     }
+    if (bounce_audio_backend_alsa_init(&player->backend, player->alsa_state,
+                                       device_name)
+        != BOUNCE_AUDIO_BACKEND_OK) {
+        return 0; /* Teardown owns and frees the state. */
+    }
+    if (player->backend.open(&player->backend, &player->format, device_name)
+        != BOUNCE_AUDIO_BACKEND_OK) {
+        return 0; /* Teardown closes and frees. */
+    }
+    (void)snprintf(player->backend_name, sizeof(player->backend_name), "alsa");
+    return 1;
+#else
+    (void)player;
+    (void)device_name;
+    return 0;
+#endif
+}
 
-    /*
-     * PipeWire is an explicit opt-in, never a fallback from ALSA. When the
-     * library is absent the request is reported unavailable exactly like a
-     * missing ALSA device, not silently rerouted.
-     */
-    if (player->requested == BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE) {
+static int bounce_audio_player_open_pulse(BounceAudioPlayer *player,
+                                          const char *device_name)
+{
 #if BOUNCE_AUDIO_HAVE_PULSE
-        player->pulse_state = (BounceAudioPulseState *)calloc(
-            1u, sizeof(*player->pulse_state));
-        if (player->pulse_state == NULL) {
-            return 0;
-        }
-        if (bounce_audio_backend_pulse_init(&player->backend,
-                                            player->pulse_state,
-                                            device_name)
-            != BOUNCE_AUDIO_BACKEND_OK) {
-            return 0; /* Teardown owns and frees the state. */
-        }
-        if (player->backend.open(&player->backend, &player->format, device_name)
-            != BOUNCE_AUDIO_BACKEND_OK) {
-            return 0; /* Reported, never worked around. */
-        }
-        {
-            const unsigned int volume = atomic_load_explicit(
-                &player->volume, memory_order_relaxed);
-            const int mirrored
-                = bounce_audio_backend_pulse_set_volume(player->pulse_state,
-                                                        volume);
-            atomic_store_explicit(&player->pulse_sink_controls_gain,
-                                  mirrored ? 1 : 0, memory_order_relaxed);
-        }
-        (void)snprintf(player->backend_name, sizeof(player->backend_name),
-                       "pipewire");
-        return 1;
+    player->pulse_state = (BounceAudioPulseState *)calloc(
+        1u, sizeof(*player->pulse_state));
+    if (player->pulse_state == NULL) {
+        return 0;
+    }
+    if (bounce_audio_backend_pulse_init(&player->backend, player->pulse_state,
+                                        device_name)
+        != BOUNCE_AUDIO_BACKEND_OK) {
+        return 0; /* Teardown owns and frees the state. */
+    }
+    if (player->backend.open(&player->backend, &player->format, device_name)
+        != BOUNCE_AUDIO_BACKEND_OK) {
+        return 0; /* Reported, never worked around. */
+    }
+    {
+        const unsigned int volume = atomic_load_explicit(
+            &player->volume, memory_order_relaxed);
+        const int mirrored = bounce_audio_backend_pulse_set_volume(
+            player->pulse_state, volume);
+        atomic_store_explicit(&player->pulse_sink_controls_gain,
+                              mirrored ? 1 : 0, memory_order_relaxed);
+    }
+    (void)snprintf(player->backend_name, sizeof(player->backend_name),
+                   "pipewire");
+    return 1;
 #else
-        (void)device_name;
-        return 0;
+    (void)player;
+    (void)device_name;
+    return 0;
 #endif
-    }
+}
 
-    if (player->requested != BOUNCE_AUDIO_PLAYER_BACKEND_NULL) {
-        /* Only an explicit NULL request may produce the Null backend. */
-        return 0;
-    }
-
-    /* Explicitly requested Null. */
+static int bounce_audio_player_open_null(BounceAudioPlayer *player)
+{
     player->null_state =
         (BounceAudioNullState *)calloc(1u, sizeof(*player->null_state));
     if (player->null_state == NULL) {
         return 0;
     }
     if (bounce_audio_backend_null_init(&player->backend, player->null_state,
-                                       device_name)
+                                       NULL)
         != BOUNCE_AUDIO_BACKEND_OK) {
         return 0; /* Teardown frees the state. */
     }
-    if (player->backend.open(&player->backend, &player->format, device_name)
+    if (player->backend.open(&player->backend, &player->format, NULL)
         != BOUNCE_AUDIO_BACKEND_OK) {
         return 0; /* Teardown closes and frees. */
     }
     (void)snprintf(player->backend_name, sizeof(player->backend_name), "null");
     return 1;
+}
+
+static int bounce_audio_player_open_backend(BounceAudioPlayer *player)
+{
+    if (player->requested == BOUNCE_AUDIO_PLAYER_BACKEND_NULL) {
+        return bounce_audio_player_open_null(player);
+    }
+
+    if (player->requested == BOUNCE_AUDIO_PLAYER_BACKEND_ALSA) {
+        return bounce_audio_player_open_alsa(
+            player, player->selected_device[0] != '\0'
+                        ? player->selected_device
+                        : (player->fallback_device[0] != '\0'
+                               ? player->fallback_device
+                               : NULL));
+    }
+
+    if (player->requested == BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE) {
+        return bounce_audio_player_open_pulse(
+            player, player->selected_device[0] != '\0'
+                        ? player->selected_device
+                        : NULL);
+    }
+
+    /* AUTO: System Default means the desktop server first, ALSA second. */
+#if BOUNCE_AUDIO_HAVE_PULSE
+    if (bounce_audio_backend_pulse_server_available()
+        && bounce_audio_player_open_pulse(player, NULL)) {
+        return 1;
+    }
+#endif
+    if (bounce_audio_player_open_alsa(
+            player, player->fallback_device[0] != '\0'
+                        ? player->fallback_device
+                        : NULL)) {
+        return 1;
+    }
+    return 0;
 }
 
 /*
@@ -503,6 +541,15 @@ BounceAudioPlayer *bounce_audio_player_create(
     }
 
     player->requested = config->backend;
+    if (!bounce_audio_player_copy_string(player->resource_root,
+                                         sizeof player->resource_root,
+                                         config->resource_root)
+        || !bounce_audio_player_copy_string(player->fallback_device,
+                                            sizeof player->fallback_device,
+                                            config->device_name)) {
+        free(player);
+        return NULL;
+    }
     player->shutdown = config->shutdown;
     player->drain_timeout_ms = config->drain_timeout_ms;
     player->volume = BOUNCE_AUDIO_VOLUME_DEFAULT;
@@ -537,7 +584,7 @@ BounceAudioPlayer *bounce_audio_player_create(
                                  : (index == 1) ? BOUNCE_AUDIO_EVENT_PICKUP
                                                 : BOUNCE_AUDIO_EVENT_POP;
 
-        if (bounce_synth_prepare(event, config->resource_root, &player->synth,
+        if (bounce_synth_prepare(event, player->resource_root, &player->synth,
                                  &player->songs[index], &player->plans[index])
             != BOUNCE_SYNTH_OK) {
             goto fail;
@@ -563,7 +610,7 @@ BounceAudioPlayer *bounce_audio_player_create(
         }
     }
 
-    if (!bounce_audio_player_open_backend(player, config->device_name)) {
+    if (!bounce_audio_player_open_backend(player)) {
         /* No usable device. A NORMAL outcome: the game runs without audio
          * rather than falling back to a fake backend. */
         goto fail;
@@ -667,8 +714,8 @@ int bounce_audio_player_set_volume(BounceAudioPlayer *player,
     /* H1 -- pairs with the worker's relaxed load; no queue lock is needed. */
     atomic_store_explicit(&player->volume, volume, memory_order_relaxed);
 #if BOUNCE_AUDIO_HAVE_PULSE
-    if (player->requested == BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE
-        && player->pulse_state != NULL) {
+    if (player->pulse_state != NULL
+        && strcmp(player->backend_name, "pipewire") == 0) {
         const int mirrored = bounce_audio_backend_pulse_set_volume(
             player->pulse_state, volume);
         atomic_store_explicit(&player->pulse_sink_controls_gain,
@@ -684,6 +731,75 @@ unsigned int bounce_audio_player_get_volume(const BounceAudioPlayer *player)
         return BOUNCE_AUDIO_VOLUME_DEFAULT;
     }
     return atomic_load_explicit(&player->volume, memory_order_relaxed);
+}
+
+const char *bounce_audio_player_effective_backend(
+    const BounceAudioPlayer *player)
+{
+    return bounce_audio_player_backend_name(player);
+}
+
+int bounce_audio_player_set_output_device(BounceAudioPlayer *player,
+                                          BounceAudioPlayerBackend backend,
+                                          const char *raw)
+{
+    unsigned int i;
+
+    if (player == NULL) {
+        return -1;
+    }
+    if (!bounce_audio_player_copy_string(player->selected_device,
+                                         sizeof player->selected_device, raw)) {
+        return 0;
+    }
+    player->requested = backend;
+
+    /* 1. Stop accepting and abandon queued work. A device change is a new
+     *    session: sounds queued for the old sink are not replayed on a new one. */
+    (void)BOUNCE_PTHREAD(pthread_mutex_lock(&player->mutex));
+    player->stop = 1;
+    player->stats.accepting = 0;
+    for (i = 0u; i < BOUNCE_AUDIO_PLAYER_QUEUE_CAPACITY; ++i) {
+        if (i < player->count) {
+            player->stats.discarded_on_shutdown++;
+        }
+    }
+    player->count = 0u;
+    (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
+
+    /* 2. Wake and join. The worker may be inside write_pcm() with the queue
+     *    mutex released; joining is the ONLY safe way to know it has finished. */
+    (void)BOUNCE_PTHREAD(pthread_cond_broadcast(&player->cond));
+    if (player->thread_started) {
+        (void)BOUNCE_PTHREAD(pthread_join(player->worker, NULL));
+        player->thread_started = 0;
+    }
+
+    /* 3. The device is idle: close it and clear the gain mirror. */
+    bounce_audio_player_close_backend(player);
+    atomic_store_explicit(&player->pulse_sink_controls_gain, 0,
+                          memory_order_relaxed);
+
+    /* 4. Open the requested device, then start a fresh worker. A failed open
+     *    leaves the game running without audio; the caller can retry with AUTO. */
+    if (!bounce_audio_player_open_backend(player)) {
+        player->running = 0;
+        return 0;
+    }
+    if (BOUNCE_PTHREAD(pthread_create(&player->worker, NULL,
+                                      bounce_audio_player_worker,
+                                      player)) != 0) {
+        bounce_audio_player_close_backend(player);
+        player->running = 0;
+        return 0;
+    }
+    player->thread_started = 1;
+    (void)BOUNCE_PTHREAD(pthread_mutex_lock(&player->mutex));
+    player->stop = 0;
+    player->stats.accepting = 1;
+    (void)BOUNCE_PTHREAD(pthread_mutex_unlock(&player->mutex));
+    player->running = 1;
+    return 1;
 }
 
 int bounce_audio_player_null_peak(const BounceAudioPlayer *player,

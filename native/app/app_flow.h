@@ -4,6 +4,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "audio_device_enum.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -386,6 +388,21 @@ typedef struct BounceSettingsState {
      */
     unsigned int volume;
     /*
+     * AUDIO SETTINGS -- the output-device list and the applied choice.
+     *
+     * The list is filled from the live enumerator once at startup by the outer
+     * application layer; this flow module only navigates and remembers which
+     * row is in force. Index 0 is always System Default. An ID that is stored
+     * but currently unavailable still restores as index 0, so the preference is
+     * kept on disk without claiming a device that cannot be used now.
+     */
+    BounceAudioOutputDeviceList output_devices;
+    /* The highlighted device row, separate from the page's selected_index. */
+    unsigned int output_device_index;
+    unsigned int applied_output_device_index;
+    bool output_device_change_pending;
+
+    /*
      * BL-005 -- NATIVE ADDITION. The reset-to-default flag.
      *
      * WHY IT LIVES HERE AND NOT IN THE RESULT. bounce_app_flow_settings_select() only
@@ -719,6 +736,33 @@ unsigned int bounce_app_flow_settings_theme_index(const BounceAppFlow *flow);
 unsigned int bounce_app_flow_settings_applied_theme_index(
     const BounceAppFlow *flow);
 unsigned int bounce_app_flow_settings_list_count(const BounceAppFlow *flow);
+
+/* AUDIO SETTINGS -- one-shot output-device application intent. */
+bool bounce_app_flow_consume_output_device_change(BounceAppFlow *flow);
+/*
+ * Set the live device list. The caller owns the enumerator result and may free
+ * it after this copy; index 0 is forced to System Default.
+ */
+void bounce_app_flow_settings_set_output_devices(
+    BounceAppFlow *flow, const BounceAudioOutputDeviceList *list);
+/*
+ * Find a stored ID in the live list. Returns 0 (System Default) when absent,
+ * invalid or unavailable, so a stale preference cannot claim a device.
+ */
+unsigned int bounce_app_flow_settings_output_device_index(
+    const BounceAppFlow *flow, const char *id);
+/* Apply a highlighted row as the effective output device. */
+int bounce_app_flow_settings_output_device_apply(BounceAppFlow *flow,
+                                                 unsigned int index);
+/* Read-only: the row in force, its stable ID and its display label. */
+unsigned int bounce_app_flow_settings_output_device_index_current(
+    const BounceAppFlow *flow);
+unsigned int bounce_app_flow_settings_applied_output_device_index(
+    const BounceAppFlow *flow);
+const char *bounce_app_flow_settings_output_device_id(
+    const BounceAppFlow *flow, unsigned int index);
+const char *bounce_app_flow_settings_output_device_label(
+    const BounceAppFlow *flow, unsigned int index);
 /*
  * The language resource row, or NULL when the index is out of range or the
  * language has no resource file. Indonesian is a NATIVE EXTENSION and
@@ -761,10 +805,11 @@ unsigned int bounce_app_flow_level_selection_selected_index(
  * immediately below it, which is the only kind of comment error worth correcting by
  * rewriting rather than by appending to.
  */
-#define BOUNCE_SETTINGS_AUDIO_VALUE_COUNT 3u
+#define BOUNCE_SETTINGS_AUDIO_VALUE_COUNT 4u
 #define BOUNCE_SETTINGS_AUDIO_ROW_ON  0u
 #define BOUNCE_SETTINGS_AUDIO_ROW_OFF 1u
 #define BOUNCE_SETTINGS_AUDIO_ROW_VOLUME 2u
+#define BOUNCE_SETTINGS_AUDIO_ROW_OUTPUT_DEVICE 3u
 
 /*
  * BL-004 -- NATIVE ADDITION. The volume setting range, 0..100 inclusive.

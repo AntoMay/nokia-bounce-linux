@@ -75,6 +75,7 @@ SOURCES = \
 	audio_backend_null.c \
 	audio_player.c \
 	audio_device_recommend.c \
+	audio_device_enum.c \
 	$(GAME_AUDIO_SOURCES) \
 	debug_tracker.c \
 	ui_shell.c \
@@ -109,7 +110,7 @@ HEADERS := $(wildcard *.h ../level/*.h ../renderer/*.h ../assets/*.h)
         check-audio-backend check-audio-backend-alsa check-audio-backend-pulse \
         check-audio-player check-audio-player-alsa check-audio-lifecycle \
         check-audio-runtime check-audio-device-config \
-        check-audio-device-recommend assets run clean
+        check-audio-device-recommend check-audio-device-enum assets run clean
 
 all: bounce_vertical_slice
 
@@ -270,6 +271,14 @@ audio_device_recommend_check: audio_device_recommend_check.c audio_device_recomm
 check-audio-device-recommend: audio_device_recommend_check
 	./audio_device_recommend_check
 
+# Output-device enumeration. Queries the desktop audio server and ALSA names
+# only; it opens no playback stream, writes no PCM and changes no host config.
+audio_device_enum_check: audio_device_enum_check.c audio_device_enum.c audio_device_enum.h
+	$(CC) $(CPPFLAGS) $(GAME_AUDIO_CFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ audio_device_enum_check.c audio_device_enum.c $(GAME_AUDIO_LIBS) -lpthread $(LDLIBS)
+
+check-audio-device-enum: audio_device_enum_check
+	./audio_device_enum_check
+
 assets: bounce_vertical_slice
 	cd ../.. && ./native/app/bounce_vertical_slice --assets
 
@@ -281,4 +290,4 @@ clean:
 	      audio_backend_check audio_backend_alsa_check audio_backend_pulse_check \
 	      audio_player_check audio_player_alsa_check audio_lifecycle_check \
 	      audio_runtime_check audio_device_config_check \
-	      audio_device_recommend_check
+	      audio_device_recommend_check audio_device_enum_check

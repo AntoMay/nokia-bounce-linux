@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -781,7 +782,8 @@ static int write_container(const BouncePersistenceRecords *records12,
     int32_t theme, bool have_theme,
     int32_t t9, bool have_t9,
     int32_t volume, bool have_volume,
-    int32_t language, bool have_language)
+    int32_t language, bool have_language,
+    const char *output_device, bool have_output_device)
 {
     static unsigned char payload[BOUNCE_PERSISTENCE_MAX_FILE_SIZE];
     static unsigned char container[BOUNCE_PERSISTENCE_MAX_FILE_SIZE];
@@ -912,6 +914,28 @@ static int write_container(const BouncePersistenceRecords *records12,
         lengths[count] = 4u;
         ++count;
         used += 4u;
+    }
+
+    if (have_output_device) {
+        /*
+         * AUDIO SETTINGS -- record 8. Raw bytes, no NUL terminator: the
+         * directory already carries the length. The empty string is a real,
+         * stored System Default choice, not an absent record.
+         */
+        size_t id_length
+            = output_device != NULL ? strlen(output_device) : 0u;
+
+        if (id_length > BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX)
+            return -1;
+        if (used + (uint32_t)id_length > (uint32_t)sizeof payload)
+            return -1;
+        if (id_length > 0u)
+            memcpy(payload + used, output_device, id_length);
+        ids[count] = BOUNCE_PERSISTENCE_RECORD_OUTPUT_DEVICE;
+        offsets[count] = used;
+        lengths[count] = (uint32_t)id_length;
+        ++count;
+        used += (uint32_t)id_length;
     }
 
 
@@ -1114,6 +1138,43 @@ static bool volume_payload(int32_t *out_volume)
 }
 
 /*
+ * AUDIO SETTINGS -- read record 8, the stable output-device ID.
+ *
+ * The empty ID is System Default and is deliberately writable, so presence is
+ * reported separately just as it is for record 6's legal zero. A corrupt,
+ * over-long or NUL-containing payload is treated as ABSENT, never as a startup
+ * failure and never as permission to delete the preference from disk.
+ */
+static bool output_device_payload(char *out, size_t capacity, bool *present)
+{
+    static unsigned char bytes[BOUNCE_PERSISTENCE_MAX_FILE_SIZE];
+    const unsigned char *payload = NULL;
+    uint32_t payload_size = 0u;
+    uint32_t size = 0u;
+    uint32_t version = 0u;
+
+    if (out == NULL || capacity == 0u)
+        return false;
+    out[0] = '\0';
+    if (present != NULL)
+        *present = false;
+    if (read_container(bytes, (uint32_t)sizeof bytes, &size, &version) != 0
+        || version != BOUNCE_PERSISTENCE_VERSION2
+        || !container_find_record(
+                bytes, size, BOUNCE_PERSISTENCE_RECORD_OUTPUT_DEVICE,
+                &payload, &payload_size)
+        || payload_size > BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX
+        || (size_t)payload_size >= capacity
+        || memchr(payload, '\0', payload_size) != NULL)
+        return false;
+    memcpy(out, payload, payload_size);
+    out[payload_size] = '\0';
+    if (present != NULL)
+        *present = true;
+    return true;
+}
+
+/*
  * NATIVE ADDITION -- write the numeric-keypad setting as record 5, preserving
  * records 1, 2, 3 and 4.
  *
@@ -1156,9 +1217,14 @@ int bounce_persistence_save_t9_enabled(int32_t enabled)
         language = 0;
         have_language = false;
     }
+    char output_device[BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX + 1u];
+    bool have_output_device = false;
+    (void)output_device_payload(output_device, sizeof output_device,
+                                &have_output_device);
     ok = write_container(
         &records12, &record3, have_record3, theme, true, ok_value, true,
-        volume, have_volume, language, have_language) == 0;
+        volume, have_volume, language, have_language,
+        output_device, have_output_device) == 0;
     return ok ? 0 : -1;
 }
 
@@ -1236,9 +1302,13 @@ int bounce_persistence_save_volume(int32_t volume)
         language = 0;
         have_language = false;
     }
+    char output_device[BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX + 1u];
+    bool have_output_device = false;
+    (void)output_device_payload(output_device, sizeof output_device,
+                                &have_output_device);
     ok = write_container(
         &records12, &record3, have_record3, theme, true, t9, true, volume, true,
-        language, have_language) == 0;
+        language, have_language, output_device, have_output_device) == 0;
     return ok ? 0 : -1;
 }
 
@@ -1335,9 +1405,59 @@ int bounce_persistence_save_language(int32_t index)
         t9 = 0;
     /* H2 -- preserve mute as a stored value, absence as absence. */
     have_volume = volume_payload(&volume);
+    char output_device[BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX + 1u];
+    bool have_output_device = false;
+    (void)output_device_payload(output_device, sizeof output_device,
+                                &have_output_device);
     ok = write_container(
         &records12, &record3, have_record3, theme, true, t9, true,
-        volume, have_volume, index, true) == 0;
+        volume, have_volume, index, true,
+        output_device, have_output_device) == 0;
+    return ok ? 0 : -1;
+}
+
+int bounce_persistence_load_output_device(char *out, size_t capacity)
+{
+    if (out == NULL || capacity == 0u)
+        return -1;
+    out[0] = '\0';
+    (void)output_device_payload(out, capacity, NULL);
+    return 0;
+}
+
+int bounce_persistence_save_output_device(const char *id)
+{
+    BouncePersistenceRecords records12;
+    BouncePersistenceRecord3 record3;
+    bool have_record3 = false;
+    int32_t theme = 0;
+    int32_t t9 = 0;
+    int32_t volume = 0;
+    bool have_volume = false;
+    int32_t language = 0;
+    bool have_language = false;
+    bool ok;
+
+    if (id != NULL && strlen(id) > BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX)
+        return -1;
+
+    if (bounce_persistence_load(&records12) != 0) {
+        records12.max_levels = 0;
+        records12.high_score = 0;
+    }
+    (void)bounce_persistence_load_record3(&record3, &have_record3);
+    if (bounce_persistence_load_theme_index(&theme) != 0)
+        theme = 0;
+    if (bounce_persistence_load_t9_enabled(&t9) != 0)
+        t9 = 0;
+    have_volume = volume_payload(&volume);
+    if (bounce_persistence_load_language(&language, &have_language) != 0) {
+        language = 0;
+        have_language = false;
+    }
+    ok = write_container(
+        &records12, &record3, have_record3, theme, true, t9, true,
+        volume, have_volume, language, have_language, id, id != NULL) == 0;
     return ok ? 0 : -1;
 }
 
@@ -1383,9 +1503,14 @@ int bounce_persistence_save_theme_index(int32_t index)
         language = 0;
         have_language = false;
     }
+    char output_device[BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX + 1u];
+    bool have_output_device = false;
+    (void)output_device_payload(output_device, sizeof output_device,
+                                &have_output_device);
     ok = write_container(
         &records12, &record3, have_record3, index, true, t9, true,
-        volume, have_volume, language, have_language) == 0;
+        volume, have_volume, language, have_language,
+        output_device, have_output_device) == 0;
     return ok ? 0 : -1;
 }
 
@@ -1435,9 +1560,13 @@ int bounce_persistence_save_record3(const BouncePersistenceRecord3 *in)
         language = 0;
         have_language = false;
     }
+    char output_device[BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX + 1u];
+    bool have_output_device = false;
+    (void)output_device_payload(output_device, sizeof output_device,
+                                &have_output_device);
     return write_container(
         &records12, in, true, theme, true, t9, have_t9, volume, have_volume,
-        language, have_language);
+        language, have_language, output_device, have_output_device);
 }
 
 /*
@@ -1495,9 +1624,13 @@ int bounce_persistence_delete_record3(void)
         have_language = false;
     }
     /* have_record3 == false: the record is omitted from the directory entirely. */
+    char output_device[BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX + 1u];
+    bool have_output_device = false;
+    (void)output_device_payload(output_device, sizeof output_device,
+                                &have_output_device);
     return write_container(
         &records12, NULL, false, theme, true, t9, have_t9, volume, have_volume,
-        language, have_language);
+        language, have_language, output_device, have_output_device);
 }
 
 int bounce_persistence_save_records_12_preserving_record3(
@@ -1554,9 +1687,14 @@ int bounce_persistence_save_records_12_preserving_record3(
         language = 0;
         have_language = false;
     }
+    char output_device[BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX + 1u];
+    bool have_output_device = false;
+    (void)output_device_payload(output_device, sizeof output_device,
+                                &have_output_device);
     return write_container(
-        in, &existing, present, theme, have_theme, t9, have_t9, volume, have_volume,
-        language, have_language);
+        in, &existing, present, theme, have_theme, t9, have_t9, volume,
+        have_volume, language, have_language,
+        output_device, have_output_device);
 }
 
 int bounce_persistence_save(const BouncePersistenceRecords *in)
@@ -1589,6 +1727,7 @@ int bounce_persistence_verify(void)
     BouncePersistenceRecords out;
     FILE *file;
     unsigned char bytes[BOUNCE_PERSISTENCE_SIZE];
+    char device_id[BOUNCE_PERSISTENCE_OUTPUT_DEVICE_MAX + 1u];
     int ok = -1;
 
     memcpy(root, template, sizeof template);
@@ -1618,6 +1757,26 @@ int bounce_persistence_verify(void)
     if (bounce_persistence_load(&out) != 0)
         goto done;
     if (out.max_levels != 7 || out.high_score != 12345)
+        goto done;
+
+    /* 2b. AUDIO SETTINGS: record 8 round-trips and survives other writers. */
+    if (bounce_persistence_load_output_device(device_id, sizeof device_id) != 0
+        || device_id[0] != '\0')
+        goto done;
+    if (bounce_persistence_save_output_device("pulse:verify-sink") != 0)
+        goto done;
+    if (bounce_persistence_load_output_device(device_id, sizeof device_id) != 0
+        || strcmp(device_id, "pulse:verify-sink") != 0)
+        goto done;
+    if (bounce_persistence_save(&in) != 0)
+        goto done;
+    if (bounce_persistence_load_output_device(device_id, sizeof device_id) != 0
+        || strcmp(device_id, "pulse:verify-sink") != 0)
+        goto done;
+    /* System Default is a stored empty string, not a deleted preference. */
+    if (bounce_persistence_save_output_device("") != 0
+        || bounce_persistence_load_output_device(device_id, sizeof device_id) != 0
+        || device_id[0] != '\0')
         goto done;
 
     /* 3. A second round trip overwrites rather than appending. */

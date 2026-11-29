@@ -2416,6 +2416,28 @@ int bounce_ui_shell_handle_press(
                 flow->settings.volume = volume;
                 return 0;
             }
+            /* AUDIO SETTINGS -- LEFT/RIGHT cycles the device highlight. The
+             * count comes from the live enumeration; SELECT is what applies it. */
+            if (bounce_app_flow_settings_page(flow)
+                    == BOUNCE_SETTINGS_PAGE_AUDIO
+                && bounce_app_flow_settings_selected_index(flow)
+                    == BOUNCE_SETTINGS_AUDIO_ROW_OUTPUT_DEVICE) {
+                unsigned int index
+                    = bounce_app_flow_settings_output_device_index_current(flow);
+                unsigned int count = flow->settings.output_devices.count;
+                if (count > 0u) {
+                    if (index >= count)
+                        index = count - 1u;
+                    if (input == BOUNCE_UI_INPUT_LEFT) {
+                        if (index > 0u)
+                            --index;
+                    } else if (index + 1u < count) {
+                        ++index;
+                    }
+                    flow->settings.output_device_index = index;
+                }
+                return 0;
+            }
             return 0;
         }
         if (input == BOUNCE_UI_INPUT_UP
@@ -3128,6 +3150,30 @@ static int draw_volume_slider(
                                      BOUNCE_UI_VOLUME_THUMB_HEIGHT, thumb_color);
 }
 
+/* AUDIO SETTINGS -- a one-line label for a 128x128 row. ALSA descriptions are
+ * long and multi-line, so the enumerator folds newlines; this keeps the row from
+ * running off the surface. The full ID is never truncated in storage. */
+static void bounce_ui_shell_short_device_label(char *dst, size_t capacity,
+                                               const char *label)
+{
+    size_t i;
+
+    if (capacity == 0u) {
+        return;
+    }
+    if (label == NULL) {
+        label = "System Default";
+    }
+    for (i = 0u; i + 1u < capacity && label[i] != '\0' && i < 8u; ++i) {
+        dst[i] = label[i];
+    }
+    if (label[i] != '\0' && i > 0u && i + 2u < capacity) {
+        dst[i++] = '.';
+        dst[i++] = '.';
+    }
+    dst[i] = '\0';
+}
+
 int bounce_ui_shell_render_settings(
     BounceSurface *surface,
     BounceRenderer *renderer,
@@ -3395,7 +3441,8 @@ const uint32_t back = ui->accent;
             = {
                 BOUNCE_LOCALE_ON,
                 BOUNCE_LOCALE_OFF,
-                BOUNCE_LOCALE_VOLUME
+                BOUNCE_LOCALE_VOLUME,
+                BOUNCE_LOCALE_NOT_YET_IMPLEMENTED
             };
         const unsigned int count = bounce_app_flow_settings_list_count(flow);
         const unsigned int limit
@@ -3408,6 +3455,8 @@ const uint32_t back = ui->accent;
                   ? BOUNCE_SETTINGS_AUDIO_ROW_ON
                   : BOUNCE_SETTINGS_AUDIO_ROW_OFF;
         const unsigned int volume = bounce_app_flow_settings_volume(flow);
+        const unsigned int applied_device
+            = bounce_app_flow_settings_applied_output_device_index(flow);
         unsigned int row;
         int y;
 
@@ -3442,12 +3491,34 @@ const uint32_t back = ui->accent;
              */
             const char *marker = (row == applied) ? "*" : " ";
 
+            if (row == BOUNCE_SETTINGS_AUDIO_ROW_OUTPUT_DEVICE
+                && applied_device > 0u) {
+                marker = "*";
+            }
+
             y = 66 + (int)row * 14;
             if (row == selected
                 && bounce_renderer_fill_rect(
                         renderer, 12, y - 2, 104, 13, highlight) != 0)
                 return -1;
-            if (row == BOUNCE_SETTINGS_AUDIO_ROW_VOLUME) {
+            if (row == BOUNCE_SETTINGS_AUDIO_ROW_OUTPUT_DEVICE) {
+                char short_label[12];
+                const unsigned int choice
+                    = bounce_app_flow_settings_output_device_index_current(flow);
+
+                bounce_ui_shell_short_device_label(
+                    short_label, sizeof short_label,
+                    bounce_app_flow_settings_output_device_label(flow, choice));
+                /* Drawn two pixels lower: the volume slider above occupies
+                 * y=102..108, and the device row must not overwrite it. */
+                if (draw_placeholder_text(
+                        renderer, 24, y + 2, " ", muted) != 0
+                    || draw_placeholder_text(
+                           renderer, 36, y + 2, "DEVICE", row_color) != 0
+                    || draw_placeholder_text(
+                           renderer, 72, y + 2, short_label, row_color) != 0)
+                    return -1;
+            } else if (row == BOUNCE_SETTINGS_AUDIO_ROW_VOLUME) {
                 /*
                  * BL-004 PARITY FIX -- the number stays, and the slider is added
                  * under the row. The number is drawn from the same `volume` the

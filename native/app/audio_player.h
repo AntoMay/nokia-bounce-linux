@@ -90,20 +90,20 @@ extern "C" {
 /*
  * Which backend to use.
  *
- * AUTO is the runtime default and it does NOT fall back. If ALSA cannot be
- * opened, the player reports that it is unavailable and the caller is expected
- * to install no sink at all, leaving the game's existing no-op behaviour in
- * place. Silently substituting the Null backend would hide a real failure, so
- * AUTO never does it. NULL is available only when a caller asks for it by name,
- * for tests, headless hosts, and debugging. PIPEWIRE is an explicit opt-in that
- * routes through the desktop server's default sink; it is not a fallback from
- * ALSA and ALSA is not a fallback from it.
+ * AUTO is the runtime default. It prefers a reachable desktop audio server
+ * (PipeWire through its PulseAudio-compatible socket) and falls back to ALSA
+ * only when that server is unavailable or refuses the stream. This is a real
+ * backend fallback, not a silent downgrade to Null: when both fail the player
+ * reports unavailable and the caller installs no sink. NULL is available only
+ * when asked for by name, for tests, headless hosts and debugging. PIPEWIRE and
+ * ALSA are explicit choices: an explicitly chosen device is never replaced by a
+ * different backend.
  */
 typedef enum BounceAudioPlayerBackend {
-    BOUNCE_AUDIO_PLAYER_BACKEND_AUTO = 0,     /* try ALSA; on failure, audio off */
+    BOUNCE_AUDIO_PLAYER_BACKEND_AUTO = 0,     /* desktop server, then ALSA */
     BOUNCE_AUDIO_PLAYER_BACKEND_NULL = 1,     /* explicit, for tests/headless */
     BOUNCE_AUDIO_PLAYER_BACKEND_ALSA = 2,     /* force ALSA, never fall back */
-    BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE = 3  /* explicit desktop sink route */
+    BOUNCE_AUDIO_PLAYER_BACKEND_PIPEWIRE = 3  /* force desktop sink, no fallback */
 } BounceAudioPlayerBackend;
 
 /*
@@ -262,6 +262,43 @@ int bounce_audio_player_set_volume(BounceAudioPlayer *player,
  * preserved.
  */
 unsigned int bounce_audio_player_get_volume(const BounceAudioPlayer *player);
+
+/*
+ * AUDIO SETTINGS -- switch the output device at runtime.
+ *
+ * `backend` is the namespace of `raw`:
+ *   AUTO     -- `raw` is ignored; the desktop server is preferred, then ALSA;
+ *   PIPEWIRE -- `raw` is a Pulse sink name, or NULL/"" for the default sink;
+ *   ALSA     -- `raw` is an ALSA PCM name, or NULL/"" for ALSA's default;
+ *   NULL     -- `raw` is ignored (test/headless path).
+ *
+ * The caller parses the namespaced ID from audio_device_enum.h; this layer
+ * deliberately has no dependency on the enumerator so its existing check
+ * binaries keep linking only the audio modules they already use.
+ *
+ * SAFETY: this stops accepting events, discards what is still queued, joins the
+ * worker, closes the old backend, opens the new one, reapplies the current
+ * volume and starts a fresh worker. No backend call is ever made while the
+ * worker can still write to it. The sink stays installed; events arriving during
+ * the swap are rejected rather than written to a closed device.
+ *
+ * Returns 1 on success, 0 if the requested device could not be opened (the
+ * player is then left with NO audio backend and no worker), -1 for a NULL
+ * player. A caller should immediately retry with AUTO to get System Default,
+ * which preserves the user's stored preference for a later restart.
+ */
+int bounce_audio_player_set_output_device(BounceAudioPlayer *player,
+                                          BounceAudioPlayerBackend backend,
+                                          const char *raw);
+
+/*
+ * AUDIO SETTINGS -- the effective backend after the last open. "auto" here
+ * means the System Default route (the desktop server, or ALSA if unavailable).
+ * The same string as backend_name(); it exists so settings code need not reach
+ * into the player's private fields.
+ */
+const char *bounce_audio_player_effective_backend(
+    const BounceAudioPlayer *player);
 
 /*
  * BL-004 PARITY FIX -- read the loudest |sample| that actually reached the output
