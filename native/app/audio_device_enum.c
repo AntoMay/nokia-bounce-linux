@@ -34,6 +34,7 @@ static void bounce_audio_enum_copy(char *dst, size_t capacity, const char *src)
     (void)snprintf(dst, capacity, "%s", src);
 }
 
+#if BOUNCE_AUDIO_HAVE_PULSE || BOUNCE_AUDIO_HAVE_ALSA
 static void bounce_audio_enum_add(BounceAudioOutputDeviceList *list,
                                   const char *prefix, const char *raw,
                                   const char *label)
@@ -67,6 +68,7 @@ static void bounce_audio_enum_add(BounceAudioOutputDeviceList *list,
     }
     list->items[list->count++] = item;
 }
+#endif /* BOUNCE_AUDIO_HAVE_PULSE || BOUNCE_AUDIO_HAVE_ALSA */
 
 #if BOUNCE_AUDIO_HAVE_PULSE
 typedef struct BouncePulseEnumContext {
