@@ -10,9 +10,11 @@ Audit ini membaca sumber kebenaran yang ditentukan `AGENTS.md`: `README.md`
 Kode produksi adalah `native/`; pohon Java hasil dekompilasi adalah referensi,
 bukan sumber yang dikompilasi atau dikirim.
 
-Pemeriksaan dilakukan terhadap HEAD `e10c063` (`Resolve M6: keypad cheats
+Pemeriksaan awal dilakukan terhadap HEAD `e10c063` (`Resolve M6: keypad cheats
 independent of T9`), worktree bersih, dengan `make -C native/app` dan
-`make -C native/app check` serta seluruh target `check-*` audio/RTPL.
+`make -C native/app check` serta seluruh target `check-*` audio/RTPL. Tindak
+lanjut perbaikan dan status terkini dicatat di bagian **Tindak lanjut** pada
+HEAD `9ac7f45` (`Resolve G13: release runtime on Escape from PAUSE`).
 
 ## Keadaan yang terverifikasi pada HEAD
 
@@ -36,10 +38,11 @@ independent of T9`), worktree bersih, dengan `make -C native/app` dan
 G1–G8, G11 dinyatakan RESOLVED. G6 adalah penyimpangan yang diterima owner
 (2 level unlock saat install baru). G9 tidak diimplementasikan secara sengaja
 (keluaran ekuivalen), G10 dan G12 adalah penyimpangan kosmetik/dokumentasi,
-G14 tidak diimplementasikan (dampak rendah). **G13 tetap PARTIAL**: kasus
-Escape-from-PAUSE menyisakan runtime, dan `input.pause` tidak punya konsumen.
-Ticket terpisah `G13-slope-rendering.md` (rotasi sprite) sudah RESOLVED di
-`93b4542` dan tidak boleh disamakan dengan G13 pause.
+G14 tidak diimplementasikan (dampak rendah). **G13 awalnya PARTIAL**, tetapi
+sudah diperbaiki pada `9ac7f45` (lihat Tindak lanjut); `input.pause` sengaja
+tetap inert sebagai trigger karena `P` adalah mapping native-only. Ticket
+terpisah `G13-slope-rendering.md` (rotasi sprite) sudah RESOLVED di `93b4542`
+dan tidak boleh disamakan dengan G13 pause.
 
 `README.md` sendiri masih membuka dengan ⚠️ **Work in Progress** dan menyatakan
 build ini "should not be considered a final or complete release".
@@ -141,36 +144,67 @@ build ini "should not be considered a final or complete release".
 | GodMode/af aktif saat New Game dalam satu proses | Latch tidak dihapus oleh New Game/reload—ini perilaku Java (field hidup di canvas `e`), bukan bug; hanya dihapus oleh inisialisasi game/start proses. |
 | Numpad T9 ON/OFF | Cheat `1/3` dan `7/8/9` bebas T9; gerak/confirm/seleksi level tetap T9-gated. NumLock OFF tidak masuk cheat. |
 
-## Kesimpulan
+## Tindak lanjut (HEAD `9ac7f45`)
 
-**Belum layak untuk publikasi publik. Layak untuk uji coba terbatas/private
-beta dengan catatan.** Save/Continue/New Game dan cheat/GodMode secara
-fungsional sudah benar dan terverifikasi; yang menghalangi rilis publik adalah
-masalah yang lebih sempit:
+Tiga blocker yang bisa diperbaiki di kode sudah ditangani:
 
-1. **HIGH — Reset-to-Default belum mengembalikan volume tersimpan.**
-   `app_apply_reset_to_default()` (`vertical_slice.c:2797-2820`) menulis theme,
-   T9, bahasa dan rekam 1/2, serta menghapus rekam 3, tetapi tidak memanggil
-   `bounce_persistence_save_volume()`. Karena `bounce_persistence_save()` adalah
-   read-modify-write, rekam 6 lama tetap ada. Proses membersihkan volume
-   in-memory ke 100 (`app_flow.c:852-853`), tetapi boot berikutnya memuat
-   volume lama dari rekam 6 (`vertical_slice.c:2649-2653`). Verifier
-   `RESET-TO-DEFAULT` saat ini tidak mengecek volume setelah relaunch.
-   Perbaikan: simpan `BOUNCE_AUDIO_VOLUME_DEFAULT` pada jalur reset dan
-   tambahkan regresi reset→restart (termasuk kasus volume tersimpan `0`).
-2. **MEDIUM — referensi dokumen rusak.** `vertical_slice.c:28918` menunjuk
-   `reverse/KEYPAD-GODMODE-ALIAS-AUDIT.md` yang tidak pernah ada di worktree
-   maupun git.
-3. **MEDIUM — G13 pause masih PARTIAL** (Escape-from-PAUSE menyisakan runtime;
-   `input.pause` tanpa konsumen). Tidak merusak save, tetapi user-visible.
-4. **MEDIUM — audibilitas audio belum terbukti** tanpa hardware ALSA; host
-   errors 141 B pada `check-audio-runtime` sudah diketahui. Perlu matriks
-   dukungan backend yang jujur di release notes.
-5. **MEDIUM — hygiene rilis:** README masih menyatakan WIP; commit lokal belum
-   di-push; tidak ada CI. Biner `*_check` hasil gate sudah dibersihkan.
-6. **LOW — penyimpangan yang diterima/didokumentasikan:** G6, G9, G10, G12,
-   G14, serta benturan ID BL-004/BL-006 dan snapshot LKT yang bertanggal.
+1. **R7 — Reset-to-Default.** `app_apply_reset_to_default()` kini ikut menulis
+   `BOUNCE_AUDIO_VOLUME_DEFAULT` ke rekam 6, di samping theme/T9/bahasa dan
+   penghapusan rekam 3. Perlu dicatat dengan jujur: jalur keyboard/pointer
+   Confirm sudah memanggil `app_commit_volume_change()` generik yang juga
+   menulis 100, jadi bug HIGH itu tidak serta-merta reproduktif lewat UI
+   standar. Perubahan ini membuat invariannya melekat pada operasi reset itu
+   sendiri, bukan pada kebetulan rute input. `RESET-TO-DEFAULT` sekarang
+   menanam volume 25 dan mengecek rekam tersimpan **dan** nilai setelah
+   relaunch (`relaunch=greyed/volumedefault`).
+2. **Referensi dokumen rusak.** Komentar di `vertical_slice.c` tidak lagi
+   menunjuk `reverse/KEYPAD-GODMODE-ALIAS-AUDIT.md` (tidak pernah ada);
+   sekarang menunjuk `audit/native-bug-audit.md` bagian M6 dan commit
+   `000a413` / `e10c063`. Tidak ada dokumen provenansi baru yang dibuat.
+3. **G13 pause.** `was_paused` di-sample sebelum `BOUNCE_APP_EVENT_MENU` dan
+   ikut ke blok capture → write Record 3 → `bounce_input_reset()` →
+   `app_end_canonical_gameplay()`. Escape dari PAUSE kini tidak meninggalkan
+   level, runtime, player, timer, atau `input.pause`. Fase C baru
+   `CONTINUE-PUBLISH` menguji semuanya; dua mutation control gagal sesuai
+   harapan (menghilangkan sample PAUSE → semua flag `no`; menghilangkan reset
+   input → hanya `paused_input_cleared=no`). `audit-report.md` dan
+   `native-bug-audit.md` sudah diperbarui.
 
-Rekomendasi: perbaiki (1) dan (2), beri keputusan owner untuk (3), lalu
-jalankan ulang gate sebelum rilis. Untuk private beta, cantumkan (3)–(6)
-secara terbuka sebagai batasan yang diketahui.
+Gate ulang pada `9ac7f45`: build `rc=0`; `make -C native/app check` `rc=0`,
+stderr 0 byte, 196 baris, nol `FAIL`; 12 target `check-*` `rc=0` (hanya
+`check-audio-runtime` yang masih membawa 141 B peringatan ALSA host yang sudah
+diketahui); ASan+UBSan `--check` dan TSan `audio_player_check` `rc=0`, stderr
+0 byte. Biner `*_check` hasil gate dibersihkan lagi sebelum commit.
+
+## Kesimpulan (setelah tindak lanjut)
+
+**Blocker fungsional sudah cleared. Layak untuk private beta; publikasi publik
+final masih menunggu keputusan/verifikasi owner, bukan perbaikan kode lagi.**
+
+Yang sudah hijau: save/Continue/New Game; seluruh kombinasi cheat/GodMode/`af`
+dan numpad/T9; settings (volume, bahasa, tema, T9, backend); Reset-to-Default;
+dan G13 pause. Gate lengkap di `9ac7f45` lolos termasuk sanitizer.
+
+Yang masih perlu keputusan atau bukti dari owner:
+
+1. **Audibilitas audio (MEDIUM, environment).** Tidak bisa dibuktikan di host
+   tanpa device ALSA yang bisa dibuka; 141 B peringatan pada
+   `check-audio-runtime` sudah diketahui. Matriks backend sudah didokumentasikan
+   di `README.md` (`auto`/`alsa` tanpa fallback, `null` hanya jika diminta,
+   `pipewire` opt-in). Release notes harus menyatakan batas ini apa adanya.
+2. **Status dokumen rilis (MEDIUM).** `README.md` masih menyatakan ⚠️ Work in
+   Progress dan "should not be considered a final or complete release". Itu
+   jujur selama (1) belum terverifikasi pada mesin owner; mengubahnya menjadi
+   klaim final tanpa verifikasi akan menjadi overclaim.
+3. **Logistik (MEDIUM).** Commit lokal belum di-push; tidak ada workflow CI;
+   kualitas saat ini bergantung pada gate manual. Putuskan apakah ingin
+   `origin/master` diperbarui dan/atau CI ditambahkan sebelum publikasi.
+4. **Penyimpangan yang diterima/didokumentasikan (LOW).** G6, G9, G10, G12,
+   G14, benturan ID BL-004/BL-006, dan snapshot LKT yang bertanggal tetap
+   perlu dicantumkan di release notes; semuanya bukan regresi baru.
+
+Rekomendasi: rilis terbatas/private beta dapat dilakukan sekarang dengan
+batasan (1)–(4) dijelaskan terbuka. Untuk rilis publik final, owner perlu
+memverifikasi audio pada hardware/CI yang representatif, memutuskan status
+README, dan melakukan push/CI/packaging. Tidak ada perbaikan kode yang
+tertunda dari audit ini.

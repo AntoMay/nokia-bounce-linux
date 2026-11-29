@@ -5,6 +5,9 @@
 > verification, bug fixing, and refinement. The current build represents
 > the present state of the reconstruction and should not be considered a
 > final or complete release.
+>
+> Status rilis dan batasan yang diketahui (termasuk hasil audit save/Continue,
+> cheat/GodMode, settings, dan audio): `audit/publication-readiness-audit.md`.
 
 ## Screenshots
 
