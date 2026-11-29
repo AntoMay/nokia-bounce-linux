@@ -194,6 +194,19 @@ and must NOT be resolved automatically.
 - **Conflicts recorded:** None yet at source level. Resource-level difference: `lang.xx` and locale file set differ from the BASE-001 tree.
 - **Notes:** The evidence hierarchy diagram and the "Last updated 2026-10-03" line predate EXT-005 and this entry; this entry is appended without altering existing registry text (Rule 5).
 
+### EXT-007 — Nokia UI API 1.1 `DirectGraphics` rotation contract
+
+- **Category:** REF / API DOCUMENTATION
+- **URL:** https://nikita36078.github.io/J2ME_Docs/docs/Nokia_UI_API_1_1/com/nokia/mid/ui/DirectGraphics.html
+- **Local artifact:** none; fetched 2026-11-29 and indexed as `EXT-007-nokia-ui-directgraphics` for `ctx_search`.
+- **Classification:** EXT-007 / API CONTRACT / SECONDARY REFERENCE. The page is a community mirror of Nokia UI API 1.1 javadoc, not a Nokia-hosted original.
+- **Role:** Establish the platform meaning of `DirectGraphics.ROTATE_90/180/270` used by BASE-001's decompiled `ImageManipulation` calls. Added 2026-11-29.
+- **Used for:** Deciding the direction of `visual_source_coordinate()` in `native/app/visual_assets.c`. No game behavior or original asset is claimed from this source.
+- **Evidence class:** Secondary API-contract reference. It does not override BASE-001; where the decompiled Java and this API contract agree, the native implementation is the side that must change.
+- **Verified facts (2026-11-29):** The javadoc states `ROTATE_90` = 90, `ROTATE_180` = 180, `ROTATE_270` = 270, and that "The image is rotated counter-clockwise", including for combined manipulation arguments (rotation first, then vertical flip, then horizontal flip).
+- **Conflicts recorded:** BASE-001 `b.java:28-36` carries the same counter-clockwise note. Native `visual_source_coordinate()` implemented `ROTATE_90` as clockwise; that conflict is fixed in this session, with the reason recorded in the native code comment.
+- **Notes:** This entry is appended without editing earlier entries (Rule 5).
+
 ---
 
 ## Part C — Knowledge-Only Sources

@@ -161,17 +161,24 @@ static void visual_source_coordinate(
             *source_x_out = width - 1 - destination_x;
             *source_y_out = height - 1 - destination_y;
             break;
+        /*
+         * Nokia UI DirectGraphics.ROTATE_90 is counter-clockwise (EXT-007;
+         * BASE-001 b.java:28-36 says the same). Destination (x,y) therefore
+         * samples source (h-1-y,x); the 270 case is the inverse. These two
+         * branches were swapped, which inverted every rotated consumer:
+         * hoop quarters 29-44, slopes 56-66 and directional power-ups.
+         */
         case BOUNCE_VISUAL_TRANSFORM_ROTATE_90:
-            *source_x_out = destination_y;
-            *source_y_out = height - 1 - destination_x;
+            *source_x_out = height - 1 - destination_y;
+            *source_y_out = destination_x;
             break;
         case BOUNCE_VISUAL_TRANSFORM_ROTATE_180:
             *source_x_out = width - 1 - destination_x;
             *source_y_out = height - 1 - destination_y;
             break;
         case BOUNCE_VISUAL_TRANSFORM_ROTATE_270:
-            *source_x_out = width - 1 - destination_y;
-            *source_y_out = destination_x;
+            *source_x_out = destination_y;
+            *source_y_out = width - 1 - destination_x;
             break;
         case BOUNCE_VISUAL_TRANSFORM_NONE:
         default:
@@ -792,6 +799,56 @@ static int visual_surface_has_nonblack(const BounceSurface *surface)
     return 0;
 }
 
+/*
+ * Pixel-level rotation regression. The atlas wedge in tile (0,0)/(0,2) has
+ * corners TL=background, TR/BL/BR=art. After counter-clockwise 90/180/270 the
+ * corner masks must be 11/7/13 respectively; the old clockwise 90 mapping
+ * produced 13 for sprite 56 and 11 for sprite 58. This exercises every
+ * slope-family sprite (55-66) and therefore the same transform used by the
+ * rotated hoop quarters and directional art, without depending on screenshots.
+ */
+static int visual_verify_rotation_corners(const BounceVisualAssets *assets)
+{
+    static const int bases[3] = {55, 59, 63};
+    static const uint32_t backgrounds[3] = {
+        UINT32_C(0xffb0e0f0),
+        UINT32_C(0xff1060b0),
+        UINT32_C(0x00000000)
+    };
+    static const int expected_masks[4] = {14, 11, 7, 13};
+    static const int xs[4] = {0, 11, 0, 11};
+    static const int ys[4] = {0, 0, 11, 11};
+    int family;
+    int rotation;
+    int corner;
+
+    for (family = 0; family < 3; ++family) {
+        for (rotation = 0; rotation < 4; ++rotation) {
+            int mask = 0;
+            const BounceImage *sprite =
+                assets->sprites[bases[family] + rotation];
+
+            if (sprite == NULL)
+                return -1;
+            for (corner = 0; corner < 4; ++corner) {
+                uint32_t pixel;
+                if (bounce_image_get_pixel(
+                        sprite,
+                        xs[corner],
+                        ys[corner],
+                        &pixel
+                    ) != 0)
+                    return -1;
+                if (pixel != backgrounds[family])
+                    mask |= 1 << corner;
+            }
+            if (mask != expected_masks[rotation])
+                return -1;
+        }
+    }
+    return 0;
+}
+
 int bounce_visual_assets_verify(const BounceVisualAssets *assets)
 {
     BounceSurface *surface;
@@ -814,6 +871,8 @@ int bounce_visual_assets_verify(const BounceVisualAssets *assets)
         return -1;
     if (bounce_image_get_pixel(assets->atlas, 0, 0, &pixel) != 0
         || ((pixel >> 24) & 0xffu) != 0u)
+        return -1;
+    if (visual_verify_rotation_corners(assets) != 0)
         return -1;
 
     surface = bounce_surface_create();
