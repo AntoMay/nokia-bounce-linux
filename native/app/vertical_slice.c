@@ -28964,6 +28964,26 @@ static BounceInputSource app_level_skip_source(
 }
 
 /*
+ * M6 -- the T9 setting gates KEYPAD CONTROL, not the cheat keys.
+ *
+ * Java reads 1, 3 and 7/8/9 as RAW KEY CODES in e.keyPressed (e.java:339,
+ * :344, :349/:356/:369). The keypad aliases are therefore admitted to the
+ * existing cheat block by keysym whether or not the numpad is enabled as a
+ * controller. The GodMode half was already keysym-gated; this adds the level
+ * half so both behave the same way. Neither alias changes the source handed
+ * to bounce_input_apply_source(), so movement, confirm and T9 remain gated.
+ */
+static bool app_keypad_level_key(KeySym key)
+{
+    return key == XK_KP_1 || key == XK_KP_3;
+}
+
+static bool app_keypad_cheat_key(KeySym key)
+{
+    return app_keypad_godmode_key(key) || app_keypad_level_key(key);
+}
+
+/*
  * STEP 65-H -- app_request_w1_completion(), the producer seam for e.java:407.
  *
  *   e.java:405-408   case 8:
@@ -29347,7 +29367,9 @@ static int x11_dispatch_event(
              * The key becomes UNRECOGNISED rather than being swallowed, which is
              * the same treatment every unmapped keysym already gets: it cannot
              * reach bounce_input_apply_source(), so it sets no held bit and cannot
-             * leave the input mask stuck.
+             * leave the input mask stuck. Cheat keysyms are the one deliberate
+             * exception: app_keypad_cheat_key() re-admits them at the consumer
+             * below without ever handing them to bounce_input_apply_source().
              */
             if (recognized_input
                 && bounce_input_source_is_keypad(source)
@@ -29392,9 +29414,16 @@ static int x11_dispatch_event(
              * XK_KP_7/8/9 also have KP_* movement sources, but those are kept
              * out of the detector: app_godmode_source() below converts the
              * KEYSYM to NUM7/8/9, and the original source still drives movement.
+             *
+             * T9 IS NOT A CHEAT GATE. app_keypad_cheat_key() also covers the
+             * keypad 1/3 level keysyms admitted below, so a numpad cheat works
+             * with the controller setting either way, exactly like the top
+             * row. With T9 off `recognized_input` is false for KP_* sources,
+             * but bounce_input_apply_source() still receives the original
+             * source, so no held bit, jump or confirm is added by this path.
              */
             if (pressed
-                && (recognized_input || app_keypad_godmode_key(key))
+                && (recognized_input || app_keypad_cheat_key(key))
                 && app->flow.state == BOUNCE_APP_STATE_GAMEPLAY) {
                 bool af_armed = false;
 
@@ -32930,7 +32959,9 @@ static int verify_god_mode_cheat_activation(void)
  *   C/D the consuming tick: the armed request is a ONE-SHOT -- it selects
  *      BOUNCE_TICK_DISPATCH_RESET_GATE, the level is reloaded (same id
  *      without af, warped id with af), the latch is cleared, and lives are
- *      carried across (verify_tick_dispatch_boundary owns that half).
+ *      carried across (verify_tick_dispatch_boundary owns that half);
+ *   B2/B3 the keypad aliases (level 1/3 and GodMode 7/8/9) act like the top
+ *      row with T9 both off and on, while NumLock-off forms stay navigation.
  *
  * NOT REPEATED HERE. The reload body itself, the one-shot clear ordering and
  * the lives carry are verify_tick_dispatch_boundary's (they drive the latch
@@ -32948,6 +32979,7 @@ static int verify_cheat_level_keys(void)
     BounceLevel *level = NULL;
     BounceRuntimeLevelTiles *runtime = NULL;
     bool keypad_alias = false;
+    bool keypad_godmode_alias = false;
     int bad = 0;
 
     if (bounce_level_load_file(path, &level) != BOUNCE_LEVEL_LOAD_OK
@@ -33040,52 +33072,105 @@ static int verify_cheat_level_keys(void)
 
     /*
      * --- B2: M6 -- NumLock-on keypad 1/3 reach the SAME consumer as top-row
-     * 1/3. The alias is keysym-only: NumLock-off XK_KP_End/XK_KP_Next stay
-     * navigation, and bounce_input_apply_source() still sees the KP_* source,
-     * so level selection and input.numeric[] are untouched.
+     * 1/3 with T9 BOTH OFF AND ON. The alias is keysym-only: NumLock-off
+     * XK_KP_End/XK_KP_Next stay navigation, and bounce_input_apply_source()
+     * still sees the KP_* source, so level selection and input.numeric[] are
+     * untouched. T9 only gates the source, never the cheat keysym.
      */
     {
+        static const bool modes[2] = { false, true }; /* T9 off, then on */
         BounceApp app;
         X11PresentationContext context;
         XEvent event;
         const int level_before = 2;
+        size_t mode;
         bool alias = true;
 
         init_static_response_app(&app, runtime, 36, 240, 0, 0);
         dispatch_fixture_context(&context);
-        (void)bounce_app_flow_restore_persisted_t9(&app.flow, true);
-        app.flow.level_id = level_before;
-        app.af = true;
-        app.level_reload_requested = false;
-
         fill_key_event(&event, KeyPress, 87u, 1u, 100u);
-        if (x11_dispatch_event(&context, &app, &event, XK_KP_1) != 0
-            || !app.level_reload_requested
-            || app.flow.level_id != level_before - 1) {
-            fprintf(stderr, "M6: keypad 1 did not warp like top-row 1\n");
-            alias = false;
-        }
-        if (x11_dispatch_event(&context, &app, &event, XK_KP_3) != 0
-            || app.flow.level_id != level_before) {
-            fprintf(stderr, "M6: keypad 3 did not warp back like top-row 3\n");
-            alias = false;
-        }
-        /* NumLock-off forms must not arm the level-skip request at all. */
-        app.flow.level_id = level_before;
-        app.level_reload_requested = false;
-        if (x11_dispatch_event(&context, &app, &event, XK_KP_End) != 0
-            || app.level_reload_requested
-            || app.flow.level_id != level_before
-            || x11_dispatch_event(&context, &app, &event, XK_KP_Next) != 0
-            || app.level_reload_requested
-            || app.flow.level_id != level_before) {
-            fprintf(stderr, "M6: NumLock-off keypad 1/3 reached the cheat\n");
-            alias = false;
+        for (mode = 0u; mode < sizeof modes / sizeof modes[0]; ++mode) {
+            (void)bounce_app_flow_restore_persisted_t9(&app.flow, modes[mode]);
+            bounce_input_reset(&app.input);
+            app.flow.level_id = level_before;
+            app.af = true;
+            app.level_reload_requested = false;
+
+            if (x11_dispatch_event(&context, &app, &event, XK_KP_1) != 0
+                || !app.level_reload_requested
+                || app.flow.level_id != level_before - 1) {
+                fprintf(stderr,
+                        "M6: keypad 1 did not warp like top-row 1 (T9 %s)\n",
+                        modes[mode] ? "on" : "off");
+                alias = false;
+            }
+            if (x11_dispatch_event(&context, &app, &event, XK_KP_3) != 0
+                || app.flow.level_id != level_before) {
+                fprintf(stderr,
+                        "M6: keypad 3 did not warp back like top-row 3"
+                        " (T9 %s)\n",
+                        modes[mode] ? "on" : "off");
+                alias = false;
+            }
+            /* NumLock-off forms must not arm the level-skip request at all. */
+            app.flow.level_id = level_before;
+            app.level_reload_requested = false;
+            if (x11_dispatch_event(&context, &app, &event, XK_KP_End) != 0
+                || app.level_reload_requested
+                || app.flow.level_id != level_before
+                || x11_dispatch_event(&context, &app, &event, XK_KP_Next) != 0
+                || app.level_reload_requested
+                || app.flow.level_id != level_before) {
+                fprintf(stderr,
+                        "M6: NumLock-off keypad 1/3 reached the cheat"
+                        " (T9 %s)\n",
+                        modes[mode] ? "on" : "off");
+                alias = false;
+            }
         }
         keypad_alias = alias;
         if (!alias)
             bad++;
         /* A/B share `runtime`; shutdown would free it before the final destroy. */
+    }
+
+    /*
+     * --- B3: the keypad GodMode alias is T9-independent for the SAME reason:
+     * its digits are raw keys, not controller actions. verify_keypad_godmode_alias
+     * exercises the sequence itself; this pins both settings at the cheat
+     * consumer so the two halves cannot drift apart again.
+     */
+    {
+        static const KeySym god_keys[6] = {
+            XK_KP_7, XK_KP_8, XK_KP_7, XK_KP_8, XK_KP_9, XK_KP_8
+        };
+        static const bool modes[2] = { false, true };
+        size_t mode;
+        bool alias = true;
+
+        for (mode = 0u; mode < sizeof modes / sizeof modes[0]; ++mode) {
+            BounceApp app;
+            X11PresentationContext context;
+            int g = -1;
+            bool god = false;
+            bool af = false;
+
+            init_static_response_app(&app, runtime, 36, 240, 0, 0);
+            dispatch_fixture_context(&context);
+            (void)bounce_app_flow_restore_persisted_t9(&app.flow, modes[mode]);
+            if (god_press_sequence(
+                    &context, &app, god_keys, 6u, &g, &god, &af) != 0
+                || !god || af || g != 0) {
+                fprintf(stderr,
+                        "M6: keypad GodMode did not arm with T9 %s"
+                        " (g=%d god=%d af=%d)\n",
+                        modes[mode] ? "on" : "off", g, (int)god, (int)af);
+                alias = false;
+            }
+        }
+        keypad_godmode_alias = alias;
+        if (!alias)
+            bad++;
     }
 
     /*
@@ -33185,8 +33270,10 @@ static int verify_cheat_level_keys(void)
     bounce_level_destroy(level);
     if (bad == 0)
         printf("G5-LEVELKEYS no-af=request-only af=warp-accumulate-wrap"
-               " keypad-alias=%s e2e=reset-gate-reload latch=one-shot PASS\n",
-               keypad_alias ? "yes" : "no");
+               " keypad-alias=%s keypad-godmode=%s"
+               " e2e=reset-gate-reload latch=one-shot PASS\n",
+               keypad_alias ? "yes" : "no",
+               keypad_godmode_alias ? "yes" : "no");
     return bad == 0 ? 0 : -1;
 }
 

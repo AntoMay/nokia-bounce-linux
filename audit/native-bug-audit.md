@@ -106,8 +106,11 @@ Fix: add `case BOUNCE_INPUT_SOURCE_KP_CONFIRM: return BOUNCE_UI_INPUT_SELECT;`.
   numpad while the top row worked. `x11_process_events()` now promotes the base
   keysym to index 1 only when the event carries the dynamically discovered
   `XK_Num_Lock` modifier; the level-skip consumer aliases `XK_KP_1/3` by keysym
-  without touching `input.numeric[]`. `NUMLOCK-KEYMAP` and the G5 keypad-alias
-  regression both fail when either half is mutated away.
+  without touching `input.numeric[]`. Cheat keysyms are admitted at the consumer
+  whether T9 is on or off -- T9 gates keypad CONTROL, not the raw-key cheats --
+  while movement, confirm and level selection stay top-row/T9-only.
+  `NUMLOCK-KEYMAP` and the G5 keypad-alias regressions (level 1/3 and GodMode
+  7/8/9, both T9 states) fail when either half is mutated away.
 - **L1 — WM close message can be spoofed (RESOLVED)**: only `data.l[0]` was
   checked, so any X client could send a one-field `ClientMessage` and force the
   `destroyApp`-equivalent save+quit. `x11_create()` now interns `WM_PROTOCOLS`
@@ -224,8 +227,9 @@ stderr) plus an ASan/UBSan run for anything touching memory or save data.
   (numpad 5) to SELECT, joining the producer in `input_state.c` to the menu's
   consumer. The same check asserts both ends.
 - **M6** — NumLock keysym promotion and the keysym-only level-skip alias are
-  covered by `NUMLOCK-KEYMAP` and `G5-LEVELKEYS keypad-alias=yes`; both mutation
-  controls make `make -C native/app check` fail.
+  covered by `NUMLOCK-KEYMAP` and `G5-LEVELKEYS keypad-alias=yes
+  keypad-godmode=yes` (T9 off and on in both); the mutation controls make
+  `make -C native/app check` fail.
 - All items from the original list are now resolved or closed as noise:
   C1/C2, H1–H3, M1–M5 and L1–L10. A fresh ASan+UBSan `--check` build is clean
   (rc=0, empty stderr), as is a ThreadSanitizer `audio_player_check` run.
