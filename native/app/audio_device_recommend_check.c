@@ -50,7 +50,8 @@ static void make_dir(const char *path)
 
 int main(void)
 {
-    static const char template[] = "/tmp/opencode/nbb-device-rec-XXXXXX";
+    /* Portable scratch: never depend on a developer-specific scratch dir. */
+    static const char template[] = "/tmp/nbb-device-rec-XXXXXX";
     char root[sizeof template];
     char proc_root[sizeof template + 32u];
     char sysfs_root[sizeof template + 32u];

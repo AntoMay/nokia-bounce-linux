@@ -35362,7 +35362,8 @@ static void vendor_check_write(const char *path, const char *text)
 
 static int verify_audio_device_recommendation(void)
 {
-    static const char template[] = "/tmp/opencode/nbb-vendor-rec-XXXXXX";
+    /* Portable scratch: never depend on a developer-specific scratch dir. */
+    static const char template[] = "/tmp/nbb-vendor-rec-XXXXXX";
     char root[sizeof template];
     char proc_root[sizeof template + 32u];
     char sysfs_root[sizeof template + 32u];

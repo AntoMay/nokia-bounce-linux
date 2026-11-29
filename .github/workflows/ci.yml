@@ -24,6 +24,13 @@ jobs:
             build-essential pkg-config libx11-dev libpng-dev \
             libasound2-dev libpulse-dev
 
+      - name: Guard against developer-only scratch paths
+        run: |
+          if grep -rn '/tmp/opencode' native/app --include='*.c' --include='*.h'; then
+            echo "::error::source depends on a developer-specific scratch directory"
+            exit 1
+          fi
+
       - name: Build (strict C11)
         run: make -C native/app
 
