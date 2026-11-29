@@ -50,8 +50,8 @@ build ini "should not be considered a final or complete release".
 ## Logistik rilis
 
 - `master` memiliki commit lokal yang belum di-push ke `origin/master`.
-- Tidak ada workflow CI (`/.github/` tidak ada); jaminan kualitas saat ini
-  bergantung pada gate lokal yang dijalankan manual.
+- Pada saat audit awal tidak ada workflow CI; jaminan kualitas bergantung pada
+  gate lokal manual. CI kemudian ditambahkan — lihat Tindak lanjut.
 - Gate menghasilkan 12 biner `*_check` untracked; semuanya dibersihkan sebelum
   laporan ini di-commit. Tidak ada `dist/` atau `__pycache__/` yang ikut.
 
@@ -196,9 +196,10 @@ Yang masih perlu keputusan atau bukti dari owner:
    Progress dan "should not be considered a final or complete release". Itu
    jujur selama (1) belum terverifikasi pada mesin owner; mengubahnya menjadi
    klaim final tanpa verifikasi akan menjadi overclaim.
-3. **Logistik (MEDIUM).** Commit lokal belum di-push; tidak ada workflow CI;
-   kualitas saat ini bergantung pada gate manual. Putuskan apakah ingin
-   `origin/master` diperbarui dan/atau CI ditambahkan sebelum publikasi.
+3. **Logistik (MEDIUM, sebagian selesai).** CI GitHub Actions sudah ditambahkan
+   di `.github/workflows/ci.yml`; jalur build + `make check` + 12 target
+   `check-*` + ASan/UBSan + TSan otomatis dijalankan. Commit lokal belum
+   di-push; putuskan apakah `origin/master` ingin diperbarui.
 4. **Penyimpangan yang diterima/didokumentasikan (LOW).** G6, G9, G10, G12,
    G14, benturan ID BL-004/BL-006, dan snapshot LKT yang bertanggal tetap
    perlu dicantumkan di release notes; semuanya bukan regresi baru.

@@ -1,0 +1,126 @@
+name: build-and-test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Strict build + check suite + auxiliary checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libx11-dev libpng-dev \
+            libasound2-dev libpulse-dev
+
+      - name: Build (strict C11)
+        run: make -C native/app
+
+      - name: In-process check suite (rc=0 and empty stderr)
+        run: |
+          set +e
+          make -C native/app check > /tmp/nbb-check.log 2> /tmp/nbb-check.err
+          rc=$?
+          set -e
+          cat /tmp/nbb-check.log
+          if [ "$rc" -ne 0 ] || [ -s /tmp/nbb-check.err ]; then
+            echo "::error::make check failed (rc=$rc) or wrote to stderr"
+            cat /tmp/nbb-check.err
+            exit 1
+          fi
+
+      - name: Auxiliary check targets
+        run: |
+          for t in \
+            check-rtpl \
+            check-audio-event \
+            check-audio-synth \
+            check-audio-backend \
+            check-audio-backend-alsa \
+            check-audio-backend-pulse \
+            check-audio-player \
+            check-audio-player-alsa \
+            check-audio-lifecycle \
+            check-audio-runtime \
+            check-audio-device-config \
+            check-audio-device-recommend
+          do
+            echo "== $t =="
+            if make -C native/app "$t" \
+                >"/tmp/nbb-$t.log" 2>"/tmp/nbb-$t.err"; then
+              # Only `make check` has a strict empty-stderr contract. ALSA hosts
+              # with no card emit known warnings on check-audio-runtime; keep
+              # them visible without failing the job.
+              if [ -s "/tmp/nbb-$t.err" ]; then
+                echo "::notice::$t wrote stderr (host warnings are allowed here)"
+                cat "/tmp/nbb-$t.err"
+              fi
+            else
+              echo "::error::$t failed"
+              cat "/tmp/nbb-$t.log"
+              cat "/tmp/nbb-$t.err"
+              exit 1
+            fi
+          done
+
+  sanitizers:
+    name: ASan+UBSan and ThreadSanitizer
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libx11-dev libpng-dev \
+            libasound2-dev libpulse-dev
+
+      - name: AddressSanitizer + UndefinedBehaviorSanitizer (--check)
+        run: |
+          STRICT="-std=c11 -Wall -Wextra -Werror -pedantic"
+          rm -f native/app/bounce_vertical_slice
+          make -C native/app \
+            CFLAGS="-O0 -g $STRICT -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            LDFLAGS="-fsanitize=address,undefined"
+          set +e
+          ./native/app/bounce_vertical_slice --check \
+            > /tmp/nbb-asan.log 2> /tmp/nbb-asan.err
+          rc=$?
+          set -e
+          cat /tmp/nbb-asan.log
+          if [ "$rc" -ne 0 ] || [ -s /tmp/nbb-asan.err ]; then
+            echo "::error::ASan+UBSan check failed (rc=$rc) or wrote to stderr"
+            cat /tmp/nbb-asan.err
+            exit 1
+          fi
+
+      - name: ThreadSanitizer (audio player check)
+        run: |
+          STRICT="-std=c11 -Wall -Wextra -Werror -pedantic"
+          rm -f native/app/audio_player_check
+          set +e
+          make -C native/app check-audio-player \
+            CFLAGS="-O0 -g $STRICT -fsanitize=thread -fno-omit-frame-pointer" \
+            LDFLAGS="-fsanitize=thread" \
+            > /tmp/nbb-tsan.log 2> /tmp/nbb-tsan.err
+          rc=$?
+          set -e
+          cat /tmp/nbb-tsan.log
+          if [ "$rc" -ne 0 ] || [ -s /tmp/nbb-tsan.err ]; then
+            echo "::error::TSan audio player check failed (rc=$rc) or wrote to stderr"
+            cat /tmp/nbb-tsan.err
+            exit 1
+          fi
