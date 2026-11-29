@@ -33435,10 +33435,12 @@ static int verify_numeric_keypad(void)
          * this too, or a forced quit would be the one route able to lose the
          * choice. Driven through the real dispatcher, as the theme case is.
          *
-         * XK_q lives in the dispatcher's chain AFTER the UI-state branch, so it is
-         * only reached from a gameplay state. Leaving the flow on the Settings page
-         * here meant the key went to the shell instead and nothing was written --
-         * which this assertion is what caught.
+         * XK_q used to sit in the dispatcher's chain AFTER the UI-state branch, so
+         * it was only reached from a gameplay state: leaving the flow on Settings
+         * meant the key went to the shell and nothing was written, which this
+         * assertion caught. L7 hoists the quit branch ahead of every
+         * state-specific branch; gameplay is still used here so the original
+         * assertion keeps its shape, and X11-DISPATCH covers Settings and About.
          */
         dispatch_fixture_context(&context);
         fill_key_event(&event, KeyPress, 24u, 1u, 100u);
@@ -33454,6 +33456,12 @@ static int verify_numeric_keypad(void)
             bad++;
         }
     }
+    /*
+     * L3 -- this is the last fixture in the verifier. Without the shutdown the
+     * level, its runtime tiles copy and the copied level path stayed allocated
+     * until process exit, which ASan reported as 2,838 bytes in five blocks.
+     */
+    bounce_game_shutdown(&app);
     persisted = 1;
     if (saved_ok)
         (void)setenv("XDG_DATA_HOME", saved, 1);

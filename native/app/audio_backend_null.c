@@ -36,11 +36,16 @@
  * lock-free path on the target we are building for. Both are fine here; 0 and
  * anything else is not, which is what the assertion rejects.
  */
-#if defined(ATOMIC_INT_LOCK_FREE) && ATOMIC_INT_LOCK_FREE
+/*
+ * L4 -- the assertion is UNCONDITIONAL. C11 requires ATOMIC_INT_LOCK_FREE to be
+ * defined; the old `#if` let a non-conforming toolchain (or a typo in the macro
+ * name) silently skip the check, which is exactly the case the assertion exists
+ * to prevent. A conforming implementation defines it as 0, 1 or 2, so `!= 0`
+ * admits both lock-free cases and rejects the lock-based fallback.
+ */
 _Static_assert(ATOMIC_INT_LOCK_FREE != 0,
                "the peak statistics require a lock-free unsigned int;"
                " a lock-based fallback would put a lock on the audio hot path");
-#endif
 
 /* Copy a bounded string, always NUL terminating. */
 static void bounce_audio_null_copy(char *dst, size_t capacity,

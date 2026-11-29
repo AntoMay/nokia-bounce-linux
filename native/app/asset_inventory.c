@@ -370,7 +370,8 @@ static int verify_level_entry(
 )
 {
     BounceLevel *level = NULL;
-    BounceRuntimeLevelTiles *runtime;
+    /* L2 -- every exit from this function must release a created tiles copy. */
+    BounceRuntimeLevelTiles *runtime = NULL;
     BounceLevelLoadStatus status;
     int result = -1;
 
@@ -387,9 +388,13 @@ static int verify_level_entry(
         || bounce_runtime_level_tiles_height(runtime) != entry->height)
         goto done;
     bounce_runtime_level_tiles_destroy(runtime);
+    runtime = NULL;
     result = 0;
 
 done:
+    /* L2 -- a dimension mismatch at either check used to leak `runtime`. */
+    if (runtime != NULL)
+        bounce_runtime_level_tiles_destroy(runtime);
     bounce_level_destroy(level);
     return result;
 }

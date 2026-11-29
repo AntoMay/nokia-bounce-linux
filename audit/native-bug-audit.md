@@ -108,15 +108,19 @@ Fix: add `case BOUNCE_INPUT_SOURCE_KP_CONFIRM: return BOUNCE_UI_INPUT_SELECT;`.
   `spoof_ignored` case: same atom in `data.l[0]`, wrong `message_type`, no store
   write and no exit. A mutation that restores the old one-field gate makes
   `--check` fail (`spoof_ignored=no`, `store=7 running=0`).
-- **L2 — Leak on failed level verification** (`asset_inventory.c:386-389`):
-  dimension mismatch `goto done` skips `bounce_runtime_level_tiles_destroy()`.
-  Check-only, per bad entry.
-- **L3 — Test fixture leak** (`vertical_slice.c:32838`, `verify_numeric_keypad`):
-  ASan reports 2,838 bytes / 5 allocations (level, runtime tiles, copied path)
-  because the final `dispatch_fixture_gameplay()` is never shut down.
-- **L4 — Lock-free assertion can compile out** (`audio_backend_null.c:39-43`):
-  `#if ATOMIC_INT_LOCK_FREE` skips the assertion when the macro is 0/undefined.
-  Make it unconditional or `#error`.
+- **L2 — Leak on failed level verification (RESOLVED)**: a dimension mismatch
+  `goto done` skipped `bounce_runtime_level_tiles_destroy()`. The tiles pointer
+  is now initialised to NULL, cleared after the successful destroy, and
+  released at the single `done:` label, so every exit path frees it.
+- **L3 — Test fixture leak (RESOLVED)**: `verify_numeric_keypad()` now calls
+  `bounce_game_shutdown()` after its final `dispatch_fixture_gameplay()`, so the
+  level, its runtime tiles and the copied path are released. An ASan+UBSan
+  `--check` build now exits 0 with empty stderr; the former 2,838-byte / 5-block
+  leak is gone.
+- **L4 — Lock-free assertion can compile out (RESOLVED)**: the `_Static_assert`
+  is unconditional. C11 always defines `ATOMIC_INT_LOCK_FREE`; the old `#if`
+  silently skipped the check when the macro was absent or zero, which is the
+  case the assertion was meant to reject.
 - **L5 — Ignored pthread/clock errors** (`audio_player.c:240-273,299-312,
   369-381,548-551,648-656,669-706`): a failed `clock_gettime()` leaves `now`
   uninitialised, producing a bogus drain deadline; lock/cond/join failures are
@@ -190,9 +194,10 @@ stderr) plus an ASan/UBSan run for anything touching memory or save data.
 - **M5** — `app_ui_input_from_source()` maps `BOUNCE_INPUT_SOURCE_KP_CONFIRM`
   (numpad 5) to SELECT, joining the producer in `input_state.c` to the menu's
   consumer. The same check asserts both ends.
-- Remaining from the original list: LOW items only. ASan still reports the
-  pre-existing 2,838-byte fixture leak (L3); no new sanitizer finding remains.
-  Audibility is still NOT PROVEN without an openable ALSA device.
+- Remaining from the original list: LOW items L5, L6, L8, L9 and L10 only
+  (L1–L4 and L7 are resolved). A fresh ASan+UBSan `--check` build is clean:
+  rc=0 with empty stderr. Audibility is still NOT PROVEN without an openable
+  ALSA device.
 
 ## Owner follow-up: vendor-aware device recommendation
 
